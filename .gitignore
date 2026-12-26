@@ -31,3 +31,9 @@
 !/docs/README.zh-CN.md
 !/docs/RELEASE.md
 !/.gitattributes
+!/docs/README.en.md
+!/docs/left-glass.png
+!/docs/workspaces.png
+!/docs/dock-settings.png
+!/presets/
+!/presets/left-glass.json

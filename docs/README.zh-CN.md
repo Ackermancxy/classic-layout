@@ -1,6 +1,6 @@
 # Classic Layout 安装指南
 
-[English](../README.md) · [发行说明](RELEASE.md) · [上游署名](../NOTICE.md)
+[展示图](../README.md) · [English](README.en.md) · [发行说明](RELEASE.md) · [上游署名](../NOTICE.md)
 
 这是给 Arch Linux 与 X11 使用的经典桌面布局。你可以只安装 Dock，也可以把整套桌面作为独立会话试用。安装器只在当前用户目录写入项目文件，保留原来的窗口管理器、登录方式和启动配置。
 
@@ -112,6 +112,19 @@ Swallow "mlvwm-spaces" Action Exec "mlvwm-spaces" exec mlvwm-spaces panel
 
 同一显示器只能有一个托盘管理器。工作区组件依赖 EWMH 和四桌面配置，切勿再从启动脚本重复启动。原版缺少相应功能时请使用方案二。手动集成时项目不会自动接管其他配置，需自行维护这些入口。
 
+## 使用左侧玻璃 Dock 预设
+
+默认 Dock 位于底部。[左侧玻璃预设](../presets/left-glass.json)采用 44 像素图标、浅色半透明底和高光边缘。透明效果需要合成器，背景取样保持关闭。
+
+先退出项目会话或停止独立 Dock。首次配置时，在最新仓库根目录运行下列命令。若使用原始 0.1.0 压缩包，请先[单独下载预设](https://raw.githubusercontent.com/Ackermancxy/classic-layout/main/presets/left-glass.json)，将它放在项目的 `presets/left-glass.json`。
+
+```sh
+mkdir -p "$HOME/.config/classic-layout"
+cp -i presets/left-glass.json "$HOME/.config/classic-layout/dock.json"
+```
+
+若提示文件已存在，请选择不覆盖，手动把所需外观字段合并到原有 JSON，保留 `items` 中的固定应用。重新启动会话或 Dock 后生效。
+
 ## 常用快捷键
 
 | 快捷键 | 功能 |
@@ -142,6 +155,6 @@ Swallow "mlvwm-spaces" Action Exec "mlvwm-spaces" exec mlvwm-spaces panel
 - 顶栏缺字时检查 Xorg 位图字体，中文缺字时安装 CJK 字体，随后重启 X 会话。托盘异常时可用 `--no-tray` 先验证其他部分。
 - 校验失败请重新下载指定附件。安装器不会自行联网下载软件、导入旧桌面目录或收集遥测。
 - 系统托盘在本地读取图标像素，工作区概览读取窗口标题，Dock 根据本机应用和窗口状态匹配图标。**玻璃背景取样默认关闭**。开启后仅在自动隐藏和合成都生效时读取 Dock 背后的窄条画面，在内存中模糊处理，不写入截图文件。
-- 首版在 Arch Linux 的两个虚拟 X11 分辨率下验证。实体多显示器和其他发行版仍待验证。完整测试命令见英文首页。
+- 首版在 Arch Linux 的两个虚拟 X11 分辨率下验证。实体多显示器和其他发行版仍待验证。完整测试命令见英文安装指南。
 
 项目原创部分采用 [MIT 许可证](../LICENSE)，MLVWM 等上游代码保留[原始版权声明](../NOTICE.md)。
