@@ -1,0 +1,82 @@
+Compatible
+EdgeResistance 50 50
+IconifyShade
+DoubleClickTime 300
+Desktopnum 4
+DisplayDeskNumber
+IconPath @ICONS@
+IconMenuIcon windows.xpm
+IconMenuItem "Applications..." Exec "System Applications" exec mlvwm-app-menu
+ShortCut
+Up	C	Desk -
+Down	C	Desk +
+Left    C       PreviousWindow
+Right   C       NextWindow
+Left    M       PreviousSameDeskWindow
+Right   M       NextSameDeskWindow
+F11     N       Fullscreen
+W	4	CloseActive
+M	4	MinimizeActive
+Left    4       TileLeft
+Right   4       TileRight
+Up      4       TileMaximize
+Down    4       RestoreLayout
+Left    S4      ThirdLeft
+Right   S4      ThirdRight
+Up      S4      TwoThirdLeft
+T       M4      ToggleAbove
+Z       4       PointerMoveActive
+X       4       PointerResizeActive
+grave   4       NextSameApplication
+1       4       Desk 0
+2       4       Desk 1
+3       4       Desk 2
+4       4       Desk 3
+1       S4      Exec "Move to Workspace 1" exec mlvwm-send-workspace 0
+2       S4      Exec "Move to Workspace 2" exec mlvwm-send-workspace 1
+3       S4      Exec "Move to Workspace 3" exec mlvwm-send-workspace 2
+4       S4      Exec "Move to Workspace 4" exec mlvwm-send-workspace 3
+D       4       ToggleShowDesktop
+Tab     M       NextSameDeskWindow
+Tab     SM      PreviousSameDeskWindow
+Return  4       Exec "Terminal" exec xterm
+space   4       Exec "Applications" exec mlvwm-app-menu
+END
+
+Menu Apps, Label "Applications", Left
+"All Applications..." Action Exec "Applications" exec mlvwm-app-menu
+"Terminal" Action Exec "Terminal" exec xterm
+"Files" Action Exec "Files" exec xdg-open ~
+@DOCK@
+END
+Menu Windows, Label "Window"
+"Next Window" Action NextSameDeskWindow
+"Minimize" Action MinimizeActive
+"Tile Left" Action TileLeft
+"Tile Right" Action TileRight
+"Fill Work Area" Action TileMaximize
+"Restore Size" Action RestoreLayout
+"Fullscreen" Action Fullscreen
+"Close Window" Action CloseActive
+END
+Menu Spaces, Label "Desktop"
+"Desktop 1" Action Desk 0
+"Desktop 2" Action Desk 1
+"Desktop 3" Action Desk 2
+"Desktop 4" Action Desk 3
+@SPACES@
+"Show Desktop" Action ToggleShowDesktop
+"End Session" Action Exit
+END
+@WIDGETS@
+MenuBar default
+Apps
+Windows
+Spaces
+END
+Style
+"*" MiniIcon windows.xpm, MaxmizeScale 90, MenuBar default
+END
+InitFunction
+Desk 0
+END

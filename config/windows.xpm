@@ -1,0 +1,22 @@
+/* XPM */
+static char *windows[] = {
+"18 16 3 1",
+". c None",
+"X c #161616",
+"o c #ffffff",
+"..................",
+".XXXXXXXXXXXX.....",
+".XooooooooooX.....",
+".XXXXXXXXXXXX.....",
+".XooooooooooX.....",
+".XoooXXXXXXXXXXXX.",
+".XoooXooooooooooX.",
+".XoooXXXXXXXXXXXX.",
+".XoooXooooooooooX.",
+".XXXXXooooooooooX.",
+".....XooooooooooX.",
+".....XooooooooooX.",
+".....XooooooooooX.",
+".....XXXXXXXXXXXX.",
+"..................",
+".................."};

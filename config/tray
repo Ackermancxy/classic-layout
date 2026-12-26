@@ -1,0 +1,15 @@
+# Fixed geometry for MLVWM's Swallow slot. Scroll sideways for more icons.
+geometry 8x1+0+1
+max_geometry 8x1
+slot_size 22x24
+icon_size 18
+no_shrink true
+icon_gravity NE
+background "#ffffff"
+# MLVWM positions the swallowed window after its initial MapRequest.
+dockapp_mode simple
+window_type normal
+window_strut none
+scrollbars horizontal
+scrollbars_size 4
+remember_icon_order false

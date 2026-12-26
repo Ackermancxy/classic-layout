@@ -1,0 +1,1126 @@
+#!/usr/bin/env python3
+# macdock-gui —— Dock 的图形设置面板(GTK3)。
+#
+# 用法:  macdock-gui
+#        或 Applications 菜单 →「Dock 设置…」
+#        或 Dock 图标/空白处右键 →「Dock 设置…」
+#
+# 设置修改合并到当前配置文件，再通知 Dock 原地更新。
+import os, sys, copy, signal, types
+
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('Gdk', '3.0')
+gi.require_version('Pango', '1.0')
+from gi.repository import Gtk, Gdk, GLib, Pango
+
+HOME = os.path.expanduser('~')
+
+# ---------------------------------------------------------------- 复用 macdock
+# 把 macdock 当模块 exec 进来,拿到同一份默认配置和同一套图标加载逻辑,
+# 保证面板显示的东西和 Dock 实际画出来的完全一致。
+# (macdock 有 if __name__ == "__main__" 守卫,exec 不会把 Dock 跑起来。)
+_mod = types.ModuleType("macdock_mod")
+_mod.__file__ = os.path.join(os.path.dirname(os.path.realpath(__file__)), "macdock")
+try:
+    with open(_mod.__file__, encoding='utf-8') as _f:
+        exec(compile(_f.read(), 'macdock', 'exec'), _mod.__dict__)
+except Exception as e:
+    sys.exit(f"无法载入 macdock:{e}")
+
+DEFAULTS       = _mod.DEFAULT_CONFIG
+load_icon      = _mod.load_icon               # (item, 高度, trim) -> GdkPixbuf
+placeholder_icon = _mod.placeholder_icon
+
+
+LABEL_W   = 118     # 标签列宽(px),所有行对齐到这一列
+LOG_PATH  = os.path.join(HOME, '.cache', 'classic-layout/gui.log')
+
+# GTK 的信号回调里抛异常时,默认只会把 traceback 打到 stderr —— 而面板多半是被
+# Dock 右键菜单用 DEVNULL 拉起来的,于是表现成「点了没反应」,极难查。
+# 这里接管:写日志 + 在状态栏里说一声,别再有哑巴失败。
+_WIN = None
+
+
+def install_excepthook():
+    import traceback, time as _time
+
+    def hook(etype, value, tb):
+        text = ''.join(traceback.format_exception(etype, value, tb))
+        try:
+            os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+            with open(LOG_PATH, 'a', encoding='utf-8') as f:
+                f.write(f"[{_time.strftime('%Y-%m-%d %H:%M:%S')}] {text}\n")
+        except OSError:
+            pass
+        try:
+            sys.__stderr__.write(text)
+        except Exception:
+            pass
+        try:
+            if _WIN is not None:
+                _WIN.set_status(f"出错了:{value}(详见 {LOG_PATH})")
+        except Exception:
+            pass
+
+    sys.excepthook = hook
+APPLY_MS  = 350     # 尾沿防抖:停手多久才写盘 + 通知 Dock
+MIN_GAP_MS = 150    # 两次写盘之间的硬下限,防止拖动滑块引发重建风暴
+
+
+# ---------------------------------------------------------------- 配置读写
+def get_path(cfg, path):
+    cur = cfg
+    for part in path.split('.'):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def set_path(cfg, path, value):
+    parts = path.split('.')
+    cur = cfg
+    for part in parts[:-1]:
+        cur = cur.setdefault(part, {})
+    cur[parts[-1]] = value
+
+
+def default_of(path):
+    return copy.deepcopy(get_path(DEFAULTS, path))
+
+
+load_merged = _mod.load_config
+
+
+def save_paths(cfg, dirty):
+    with _mod.config_edit() as current:
+        for path in dirty:
+            set_path(current, path, copy.deepcopy(get_path(cfg, path)))
+    dirty.clear()
+
+
+def signal_dock():
+    pid = _mod.running_pid()
+    if not pid:
+        return False
+    try:
+        os.kill(pid, signal.SIGUSR1)
+    except OSError:
+        return False
+    return True
+
+
+def cursor_themes():
+    """本机装了哪些光标主题(有 cursors/ 子目录的)。"""
+    out = []
+    for d in [os.path.join(HOME, '.local/share/icons'), os.path.join(HOME, '.icons'),
+              '/usr/share/icons']:
+        if not os.path.isdir(d):
+            continue
+        for n in sorted(os.listdir(d)):
+            if n not in out and os.path.isdir(os.path.join(d, n, 'cursors')):
+                out.append(n)
+    return out or ["Adwaita"]
+
+
+# ---------------------------------------------------------------- 样式
+CSS = """
+window, .background { background-color: #f5f5f7; color: #1d1d1f; }
+scrolledwindow, viewport { background-color: transparent; border: none; }
+
+label.name { color: #1d1d1f; font-size: 13px; }
+label.dim  { color: #86868b; font-size: 11px; }
+label.section { color: #6e6e73; font-size: 12px; font-weight: 600; }
+label.status { color: #86868b; font-size: 12px; }
+
+/* 分组白卡。GTK3 没有 overflow:hidden,border-radius 裁不到子控件,
+   所以子行的 hover 一律内缩(margin),不去碰卡片的圆角。 */
+.card {
+  background-color: #ffffff;
+  border: 1px solid rgba(0,0,0,0.07);
+  border-radius: 10px;
+  margin: 0 16px 4px 16px;
+  padding: 3px 0;
+}
+
+.row { padding: 5px 12px; margin: 1px 7px; border-radius: 7px; }
+.row:hover { background-color: rgba(0,0,0,0.035); }
+
+separator { background-color: rgba(0,0,0,0.07); min-height: 1px; margin: 3px 14px; }
+
+button { background-image: none; border-radius: 7px; }
+button.suggested-action {
+  background-color: #0a84ff; color: #ffffff; border: none;
+  padding: 5px 16px; font-weight: 500;
+}
+button.suggested-action:hover { background-color: #0071e3; }
+button.suggested-action:disabled { background-color: #b9dcff; color: #ffffff; }
+button.flat { background-color: transparent; border: none; box-shadow: none;
+              min-width: 26px; min-height: 26px; padding: 0; }
+button.flat:hover { background-color: rgba(0,0,0,0.07); }
+
+/* 开关 */
+switch { background-image: none; background-color: #e5e5ea; border: none;
+         border-radius: 9999px; min-width: 40px; min-height: 22px; }
+switch:checked { background-color: #0a84ff; }
+switch slider { background-image: none; background-color: #ffffff; border: none;
+                border-radius: 9999px; min-width: 18px; min-height: 18px; margin: 2px; }
+
+/* 滑块:GTK3 里填充段叫 highlight(不是 progress,写错静默无效) */
+scale trough { background-image: none; background-color: #e5e5ea;
+               border: none; border-radius: 9999px; min-height: 4px; }
+scale highlight { background-image: none; background-color: #0a84ff;
+                  border-radius: 9999px; min-height: 4px; }
+scale slider { background-image: none; background-color: #ffffff;
+               border: 1px solid rgba(0,0,0,0.10); border-radius: 9999px;
+               min-width: 17px; min-height: 17px; margin: -7px 0; }
+scale:disabled trough, scale:disabled slider { background-color: #ececf0; }
+
+spinbutton { background-image: none; background-color: #f5f5f7;
+             border: 1px solid rgba(0,0,0,0.10); border-radius: 6px;
+             min-height: 26px; }
+spinbutton:focus { border-color: #0a84ff; }
+
+combobox button { background-image: none; background-color: #f5f5f7;
+                  border: 1px solid rgba(0,0,0,0.10); border-radius: 6px;
+                  padding: 1px 8px; min-height: 24px; }
+combobox button:focus { border-color: #0a84ff; }
+
+entry, searchentry { background-image: none; background-color: #ffffff;
+                     border: 1px solid rgba(0,0,0,0.12); border-radius: 6px;
+                     min-height: 26px; }
+entry:focus, searchentry:focus { border-color: #0a84ff; }
+
+menu, popover { background-color: #ffffff; }
+list { background-color: transparent; }
+list row { border-radius: 6px; padding: 3px 6px; }
+list row:selected { background-color: #0a84ff; color: #ffffff; }
+list row:selected label { color: #ffffff; }
+"""
+
+
+def install_css():
+    prov = Gtk.CssProvider()
+    prov.load_from_data(CSS.encode('utf-8'))
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+
+# ---------------------------------------------------------------- 参数表
+# (显示名, 键路径, 类型, 范围/选项, 说明)
+#   类型 "int"/"float" → 范围是 (最小, 最大, 步长, 小数位)
+#   类型 "bool"        → 范围 None
+#   类型 "enum"        → 范围是选项列表
+SECTIONS = [
+    ("尺寸", [
+        ("图标高度",   "icon_height",   "int",  (16, 128, 1, 0),  "图标静止时的高度(px)"),
+        ("图标间距",   "cell_gap",      "int",  (0, 60, 1, 0),    "图标之间的间距"),
+        ("白条内边距", "bar_padding",   "int",  (0, 40, 1, 0),    "图标离条边的距离"),
+        ("圆点预留",   "dot_area",      "int",  (0, 30, 1, 0),    "白条底部留给圆点的高度"),
+        ("距屏幕底边", "margin_bottom", "int",  (0, 200, 1, 0),   "Dock 距屏幕底部"),
+        ("裁剪透明边", "trim_icons",    "bool", None,             "裁掉图标四周透明边距,否则视觉大小不一"),
+        ("铺满停靠边", "full_width",    "bool", None,             "白条延伸到停靠边的两端"),
+    ]),
+    ("形状", [
+        ("超椭圆指数", "exponent",     "float", (2.0, 10.0, 0.1, 2),  "Apple 图标 ≈ 5"),
+        ("圆角比例",   "corner_ratio", "float", (0.01, 0.5, 0.01, 2), "占短边比例,Apple ≈ 0.22~0.26"),
+        ("圆角平滑度", "curve_steps",  "int",   (8, 200, 8, 0),       "圆角逼近段数,越大越平滑"),
+    ]),
+    ("放大镜", [
+        ("开启放大",   "magnify",       "bool",  None,                "光标悬停时图标放大(macOS 那种)"),
+        ("最大放大倍数", "mag_max_scale", "float", (1.0, 3.0, 0.01, 2), "光标正下方图标的倍数"),
+        ("影响范围",   "mag_radius",    "float", (0.0, 8.0, 0.1, 2),  "以图标宽度为单位"),
+        ("跟随速度",   "anim_follow",   "float", (0.02, 1.0, 0.01, 2), "每帧收敛比例,大=更跟手"),
+        ("缩回速度",   "anim_leave",    "float", (0.02, 1.0, 0.01, 2), "移开后缩回的速度,大=更快"),
+        ("白条随之伸缩", "bar_stretch",  "bool",  None,                "白条宽度跟随放大的整行,关掉图标会戳出条外"),
+    ]),
+    ("自动隐藏", [
+        ("玻璃背景取样", "glass_sampling", "bool", None, "仅自动隐藏且已合成时，在内存中读取并模糊停靠栏背后的屏幕区域。默认关闭。"),
+        ("自动隐藏",   "autohide",         "bool", None,             "不用时缩到屏幕外,光标移到停靠边中央再显示"),
+        ("触发距离",   "autohide_trigger", "int",  (0, 100, 1, 0),   "光标与停靠边的距离，单位像素"),
+        ("缩回延迟",   "autohide_delay",   "int",  (0, 2000, 25, 0), "光标离开后多久缩下去(ms)"),
+        ("轮询间隔",   "autohide_poll_ms", "int",  (10, 500, 5, 0),  "隐藏时收不到事件,只能轮询指针(ms)"),
+    ]),
+    ("运行中圆点", [
+        ("显示圆点",   "dot_enabled",  "bool",  None,                  "软件已开启时在图标下画个圆点"),
+        ("圆点半径",   "dot_radius",   "float", (0.0, 6.0, 0.1, 1),    "px"),
+        ("水平偏移",   "dot_offset_x", "float", (-20.0, 20.0, 0.5, 1), "相对图标中心,正=右"),
+        ("距图标底边", "dot_offset_y", "float", (0.0, 30.0, 0.5, 1),   "px,正=向下"),
+    ]),
+    ("光标", [
+        ("光标主题",   "cursor_theme", "enum", cursor_themes(), "本机装了的光标主题"),
+        ("空白处光标", "cursor",       "enum",
+         ["default", "pointer", "text", "crosshair", "hand2", "left_ptr"], "Dock 空白处的光标"),
+        ("图标上光标", "cursor_icon",  "enum",
+         ["pointer", "default", "hand2", ""], "悬停在图标上;最后一项=与上方相同"),
+    ]),
+    ("投影 / 合成器", [
+        ("使用合成器", "use_compositor",        "bool",  None,                "透明和投影的前提,关掉整条 Dock 变不透明且无投影"),
+        ("自动启动 picom", "auto_start_compositor", "bool", None,             "没发现合成器时自动拉起 picom(xrender 后端)"),
+        ("投影模糊",   "shadow_blur",           "float", (0.0, 60.0, 1.0, 0), "整条 Dock 的投影模糊半径"),
+        ("投影浓度",   "shadow_alpha",          "float", (0.0, 1.0, 0.02, 2), "整条 Dock 的投影浓度"),
+        ("投影下移量", "shadow_offset",         "float", (0.0, 30.0, 0.5, 1), "投影相对 Dock 下移"),
+        ("投影留白",   "shadow_margin",         "int",   (0, 100, 1, 0),      "窗口为投影预留的边距,通常不用改"),
+        ("图标影模糊", "icon_shadow_blur",      "float", (0.0, 20.0, 0.5, 1), "每个图标自身投影的模糊"),
+        ("图标影浓度", "icon_shadow_alpha",     "float", (0.0, 1.0, 0.02, 2), "每个图标自身投影的浓度"),
+        ("图标影下移", "icon_shadow_offset",    "float", (0.0, 10.0, 0.5, 1), "每个图标自身投影的下移"),
+    ]),
+    ("位置 / 运行中", [
+        ("停靠位置",   "position",     "enum",
+         [("bottom", "底部"), ("left", "左侧"), ("right", "右侧")], "Dock 贴屏幕的哪条边"),
+        ("侧边距",     "margin_side",  "int",  (0, 200, 1, 0), "左右停靠时距屏幕边的距离(底部用上方「距屏幕底边」)"),
+        ("显示运行中", "show_running", "bool", None,             "没钉进 Dock 的应用跑起来时,临时在末尾补一个图标"),
+        ("临时图标间距", "temp_gap",   "int",  (0, 80, 1, 0),    "临时那组图标前面多留的空隙"),
+    ]),
+    ("窗口行为", [
+        ("悬停提示名", "tooltips",          "bool", None,              "光标停在图标上时显示名字气泡"),
+        ("抢置顶间隔", "raise_interval_ms", "int",  (0, 5000, 50, 0),  "mlvwm 不保持置顶,靠定时 raise(ms);0=不抢"),
+    ]),
+]
+
+# 颜色:显示名, 颜色键, 配套的透明度键(None = 不透明)
+COLOR_SECTION = [
+    ("白条底色",   "colors.bar",      "colors.bar_alpha"),
+    ("白条描边",   "colors.bar_edge", "colors.bar_edge_alpha"),
+    ("顶边高光",   "colors.bar_hi",   "colors.bar_hi_alpha"),
+    ("运行圆点",   "colors.dot",      None),
+    ("提示框底色", "colors.tip_bg",   "colors.tip_bg_alpha"),
+    ("提示框文字", "colors.tip_fg",   None),
+]
+
+
+# ---------------------------------------------------------------- 行控件
+def forward_scroll(widget, event):
+    """滚轮落在滑块/数字框/下拉上时,把滚动转给整页,而不是改数值。
+
+    GTK 默认会拿滚轮去调 Gtk.Scale / Gtk.SpinButton / Gtk.ComboBox 的值 ——
+    在这一整页都是滑块的设置面板里,等于「想往下翻页,结果改了设置」。必须拦掉:
+    返回 True 就不走默认处理,值不会被滚轮动到。
+    """
+    sw = widget.get_ancestor(Gtk.ScrolledWindow)
+    if sw is None:
+        return False
+    adj = sw.get_vadjustment()
+    dy = 0.0
+    d = event.direction
+    if d == Gdk.ScrollDirection.UP:
+        dy = -1.0
+    elif d == Gdk.ScrollDirection.DOWN:
+        dy = 1.0
+    elif d == Gdk.ScrollDirection.SMOOTH:
+        try:
+            ok, _dx, sdy = event.get_scroll_deltas()
+            dy = sdy if ok else 0.0
+        except Exception:
+            dy = 0.0
+    else:
+        return False
+    adj.set_value(adj.get_value() + dy * adj.get_step_increment() * 3)
+    return True
+
+
+def section_label(text):
+    lbl = Gtk.Label(label=text, xalign=0)
+    lbl.get_style_context().add_class("section")
+    lbl.set_margin_start(20)
+    lbl.set_margin_end(16)
+    lbl.set_margin_top(18)
+    lbl.set_margin_bottom(6)
+    return lbl
+
+
+class ValueRow(Gtk.Box):
+    """数值行:标签 + 滑块 + 数值框,滑块和数值框共用同一个 Gtk.Adjustment。
+
+    共用一个 adjustment 是有意的 —— 只有一个 value-changed 源,
+    拖滑块和敲数字不会互相打架,也不会双触发。
+    """
+
+    def __init__(self, label, path, kind, rng, desc, on_change, value, default):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.get_style_context().add_class("row")
+        self.path, self.on_change, self.kind, self.default = path, on_change, kind, default
+        self._guard = False
+        lo, hi, step, self.digits = rng
+
+        name = Gtk.Label(label=label, xalign=0)
+        name.get_style_context().add_class("name")
+        name.set_size_request(LABEL_W, -1)
+        self.pack_start(name, False, False, 0)
+
+        v = float(value if value is not None else default)
+        v = min(max(v, lo), hi)
+        self.adj = Gtk.Adjustment(value=v, lower=lo, upper=hi,
+                                  step_increment=step, page_increment=step * 10)
+
+        self.scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.adj)
+        self.scale.set_draw_value(False)
+        self.scale.set_hexpand(True)
+        self.scale.set_valign(Gtk.Align.CENTER)
+        self.pack_start(self.scale, True, True, 0)
+
+        self.spin = Gtk.SpinButton(adjustment=self.adj, climb_rate=step, digits=self.digits)
+        self.spin.set_numeric(True)
+        self.spin.set_width_chars(7)
+        self.spin.set_valign(Gtk.Align.CENTER)
+        self.pack_start(self.spin, False, False, 0)
+
+        self.reset = Gtk.Button.new_from_icon_name("edit-undo-symbolic", Gtk.IconSize.BUTTON)
+        self.reset.get_style_context().add_class("flat")
+        self.reset.set_tooltip_text(f"恢复默认值 {self._fmt(default)}")
+        self.reset.set_valign(Gtk.Align.CENTER)
+        self.reset.connect("clicked", lambda *_: self.set_value(self.default, notify=True))
+        self.pack_start(self.reset, False, False, 0)
+
+        if desc:
+            self.set_tooltip_text(desc)
+
+        self.scale.connect("scroll-event", forward_scroll)
+        self.spin.connect("scroll-event", forward_scroll)
+        self.adj.connect("value-changed", self._changed)   # 初值设完之后才接信号
+        self._sync_reset()
+
+    def _fmt(self, v):
+        return f"{int(round(v))}" if self.kind == "int" else f"{v:.{self.digits}f}"
+
+    def _snap(self, v):
+        return int(round(v)) if self.kind == "int" else round(v, self.digits)
+
+    def _sync_reset(self):
+        self.reset.set_sensitive(abs(self.adj.get_value() - float(self.default)) > 1e-9)
+
+    def _changed(self, adj):
+        self._sync_reset()
+        if not self._guard:
+            self.on_change(self.path, self._snap(adj.get_value()))
+
+    def set_value(self, v, notify=False):
+        self._guard = True
+        self.adj.set_value(float(v))
+        self._guard = False
+        self._sync_reset()
+        if notify:
+            self.on_change(self.path, self._snap(v))
+
+
+class BoolRow(Gtk.Box):
+    def __init__(self, label, path, desc, on_change, value, default):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.get_style_context().add_class("row")
+        self.path, self.on_change, self.default = path, on_change, default
+        self._guard = False
+
+        name = Gtk.Label(label=label, xalign=0)
+        name.get_style_context().add_class("name")
+        name.set_size_request(LABEL_W, -1)
+        self.pack_start(name, False, False, 0)
+        self.pack_start(Gtk.Box(), True, True, 0)          # 撑开,开关靠右
+
+        self.sw = Gtk.Switch()
+        self.sw.set_active(bool(value))
+        self.sw.set_valign(Gtk.Align.CENTER)
+        self.pack_start(self.sw, False, False, 0)
+
+        if desc:
+            self.set_tooltip_text(desc)
+
+        self.sw.connect("notify::active", self._changed)
+
+    def _changed(self, *_):
+        if not self._guard:
+            self.on_change(self.path, bool(self.sw.get_active()))
+
+    def set_value(self, v, notify=False):
+        self._guard = True
+        self.sw.set_active(bool(v))
+        self._guard = False
+        if notify:
+            self.on_change(self.path, bool(v))
+
+
+class EnumRow(Gtk.Box):
+    def __init__(self, label, path, options, desc, on_change, value, default):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        self.get_style_context().add_class("row")
+        self.path, self.on_change, self.default = path, on_change, default
+        self._guard = False
+        # 选项可以是纯字符串,也可以是 (值, 显示名) —— 配置里存英文值、界面显示中文。
+        # 空串在 UI 里有特殊含义(「同上」),显示和取值要分开映射。
+        self.options = []
+        for o in options:
+            if isinstance(o, (tuple, list)):
+                self.options.append((o[0], o[1]))
+            else:
+                self.options.append((o, "(同上)" if o == "" else o))
+
+        name = Gtk.Label(label=label, xalign=0)
+        name.get_style_context().add_class("name")
+        name.set_size_request(LABEL_W, -1)
+        self.pack_start(name, False, False, 0)
+        self.pack_start(Gtk.Box(), True, True, 0)
+
+        self.combo = Gtk.ComboBoxText()
+        for _, disp in self.options:
+            self.combo.append_text(disp)
+        self.combo.set_valign(Gtk.Align.CENTER)
+        self.pack_start(self.combo, False, False, 0)
+
+        if desc:
+            self.set_tooltip_text(desc)
+
+        self.combo.connect("scroll-event", forward_scroll)
+        self._select(value)
+        self.combo.connect("changed", self._changed)
+
+    def _select(self, value):
+        idx = next((i for i, (v, _) in enumerate(self.options) if v == value), 0)
+        self._guard = True
+        self.combo.set_active(idx)
+        self._guard = False
+
+    def _changed(self, *_):
+        if not self._guard and self.combo.get_active() >= 0:
+            self.on_change(self.path, self.options[self.combo.get_active()][0])
+
+    def set_value(self, v, notify=False):
+        self._select(v)
+        if notify:
+            self.on_change(self.path, v)
+
+
+def _rgba_from_hex(text):
+    r = Gdk.RGBA()
+    r.parse(text if text.startswith('#') else '#' + str(text))
+    return r
+
+
+def _hex_from_rgba(c):
+    return '#%02x%02x%02x' % (int(c.red * 255 + .5), int(c.green * 255 + .5), int(c.blue * 255 + .5))
+
+
+class ColorRow(Gtk.Box):
+    """颜色行:标签 + 色块 + #hex 输入 + 配套透明度滑块(全都塞在一行里)。"""
+
+    def __init__(self, label, path, alpha_path, on_change, cfg):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.get_style_context().add_class("row")
+        self.path, self.alpha_path, self.on_change = path, alpha_path, on_change
+        self._guard = False
+
+        name = Gtk.Label(label=label, xalign=0)
+        name.get_style_context().add_class("name")
+        name.set_size_request(LABEL_W, -1)
+        self.pack_start(name, False, False, 0)
+        self.pack_start(Gtk.Box(), True, True, 0)
+
+        hexval = str(get_path(cfg, path) or "#ffffff")
+
+        self.btn = Gtk.ColorButton()     # 默认就不带 alpha —— 透明度由右边那根滑块管
+        self.btn.set_rgba(_rgba_from_hex(hexval))
+        self.btn.set_valign(Gtk.Align.CENTER)
+        self.pack_start(self.btn, False, False, 0)
+
+        self.entry = Gtk.Entry()
+        self.entry.set_width_chars(8)
+        self.entry.set_max_length(7)
+        self.entry.set_text(hexval)
+        self.entry.set_valign(Gtk.Align.CENTER)
+        self.pack_start(self.entry, False, False, 0)
+
+        self.adj = None
+        self.scale = None
+        if alpha_path:
+            a = float(get_path(cfg, alpha_path) or 1.0)
+            self.adj = Gtk.Adjustment(value=a, lower=0.0, upper=1.0,
+                                      step_increment=0.02, page_increment=0.1)
+            self.scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.adj)
+            self.scale.set_draw_value(False)
+            self.scale.set_size_request(120, -1)
+            self.scale.set_valign(Gtk.Align.CENTER)
+            self.set_tooltip_text("左边色块调颜色,右边滑块调不透明度")
+            self.pack_start(self.scale, False, False, 0)
+
+        self.btn.connect("color-set", self._from_button)
+        self.entry.connect("activate", self._from_entry)
+        self.entry.connect("focus-out-event", self._on_focus_out)
+        if self.scale is not None:
+            self.scale.connect("scroll-event", forward_scroll)
+        if self.adj is not None:
+            self.adj.connect("value-changed", self._from_alpha)
+
+    def _on_focus_out(self, *_):
+        self._from_entry()
+        return False
+
+    def _from_button(self, *_):
+        if self._guard:
+            return
+        h = _hex_from_rgba(self.btn.get_rgba())
+        self._guard = True
+        self.entry.set_text(h)
+        self._guard = False
+        self.on_change(self.path, h)
+
+    def _from_entry(self, *_):
+        if self._guard:
+            return
+        t = self.entry.get_text().strip().lower()
+        if len(t) == 7 and t[0] == '#' and all(c in '0123456789abcdef' for c in t[1:]):
+            self._guard = True
+            self.btn.set_rgba(_rgba_from_hex(t))
+            self._guard = False
+            self.on_change(self.path, t)
+
+    def _from_alpha(self, adj):
+        if not self._guard:
+            self.on_change(self.alpha_path, round(adj.get_value(), 2))
+
+    def set_color(self, hexval):
+        self._guard = True
+        self.entry.set_text(hexval)
+        self.btn.set_rgba(_rgba_from_hex(hexval))
+        self._guard = False
+
+    def set_alpha(self, v):
+        if self.adj is not None:
+            self._guard = True
+            self.adj.set_value(float(v))
+            self._guard = False
+
+
+# ---------------------------------------------------------------- 应用选择器
+_ICON_CACHE = {}
+
+
+def app_icon_image(item, size=22):
+    key = (_mod.item_key(item), _mod.icon_specs(item), size)
+    if key not in _ICON_CACHE:
+        _ICON_CACHE[key] = load_icon(item, size)
+    return _ICON_CACHE[key]
+
+
+class AppChooser(Gtk.Dialog):
+    """可搜索的已安装应用列表。图标按需加载(滚到哪加载哪),不然几百个应用会卡。"""
+
+    def __init__(self, parent, apps):
+        super().__init__(title="添加应用到 Dock", transient_for=parent, modal=True)
+        self.set_default_size(470, 520)
+        self.result = None
+
+        cancel = self.add_button("取消", Gtk.ResponseType.CANCEL)
+        cancel.get_style_context().add_class("flat")
+        ok = self.add_button("添加", Gtk.ResponseType.OK)
+        ok.get_style_context().add_class("suggested-action")
+        self.set_default_response(Gtk.ResponseType.OK)
+
+        area = self.get_content_area()
+        area.set_spacing(8)
+        area.set_border_width(12)
+
+        self.search = Gtk.SearchEntry()
+        self.search.set_placeholder_text("输入名字过滤…")
+        area.pack_start(self.search, False, False, 0)
+
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_filter_func(self._filter)
+        self.listbox.set_activate_on_single_click(False)
+        self.listbox.connect("row-activated", lambda _, row: self._choose(row))
+        self.listbox.connect("row-selected", lambda *_: self._sync_selection())
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.set_shadow_type(Gtk.ShadowType.NONE)
+        sw.add(self.listbox)
+        area.pack_start(sw, True, True, 0)
+
+        for a in apps:
+            self.listbox.add(self._row(a))
+
+        self.search.connect("search-changed", self._search_changed)
+        self.search.connect("activate", lambda *_: self.response(Gtk.ResponseType.OK))
+        self.connect("response", self._response)
+        self.scroller = sw
+        sw.get_vadjustment().connect("value-changed", self._queue_icons)
+        sw.connect("size-allocate", self._queue_icons)
+        self._icons_source = None
+        self.connect("destroy", self._cancel_icons)
+        self.show_all()
+        self.search.grab_focus()
+        self._search_changed()
+
+    def _row(self, item):
+        name = item["name"]
+        cmd = item["desktop_id"]
+        row = Gtk.ListBoxRow()
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        box.set_border_width(3)
+
+        img = Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.BUTTON)
+        img.set_size_request(22, 22)
+        box.pack_start(img, False, False, 0)
+        # 真正加载图标推迟到这一行第一次显示时,避免开面板时读几百个文件
+        row._img = img
+        row._app = item
+
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        lbl = Gtk.Label(label=name, xalign=0)
+        lbl.get_style_context().add_class("name")
+        text.pack_start(lbl, False, False, 0)
+        sub = Gtk.Label(label=cmd, xalign=0)
+        sub.get_style_context().add_class("dim")
+        sub.set_ellipsize(Pango.EllipsizeMode.END)
+        sub.set_max_width_chars(46)
+        text.pack_start(sub, False, False, 0)
+        box.pack_start(text, True, True, 0)
+
+        row.add(box)
+        return row
+
+    def _cancel_icons(self, *_):
+        if self._icons_source is not None:
+            GLib.source_remove(self._icons_source)
+            self._icons_source = None
+
+    def _queue_icons(self, *_):
+        if self._icons_source is None:
+            self._icons_source = GLib.idle_add(self._load_visible_icons)
+
+    def _load_visible_icons(self):
+        self._icons_source = None
+        adj = self.scroller.get_vadjustment()
+        start, end = adj.get_value(), adj.get_value() + adj.get_page_size()
+        for row in self.listbox.get_children():
+            if not row.get_child_visible() or getattr(row, "_loaded", False):
+                continue
+            rect = row.get_allocation()
+            if rect.y + rect.height < start or rect.y > end:
+                continue
+            row._loaded = True
+            row._img.set_from_pixbuf(app_icon_image(row._app))
+        return False
+
+    def _filter(self, row):
+        q = self.search.get_text().strip().casefold()
+        item = row._app
+        return not q or any(q in item[k].casefold() for k in ("name", "command", "desktop_id"))
+
+    def _sync_selection(self):
+        row = self.listbox.get_selected_row()
+        self.set_response_sensitive(Gtk.ResponseType.OK, row is not None and self._filter(row))
+
+    def _search_changed(self, *_):
+        self.listbox.invalidate_filter()
+        row = self.listbox.get_selected_row()
+        if row is None or not self._filter(row):
+            hit = next((r for r in self.listbox.get_children() if self._filter(r)), None)
+            self.listbox.select_row(hit)
+        self.scroller.get_vadjustment().set_value(0)
+        self._sync_selection()
+        self._queue_icons()
+
+    def _choose(self, row):
+        self.listbox.select_row(row)
+        self.response(Gtk.ResponseType.OK)
+
+    def _response(self, _, response):
+        if response != Gtk.ResponseType.OK:
+            return
+        row = self.listbox.get_selected_row()
+        if row is None or not self._filter(row):
+            self.stop_emission_by_name("response")
+            return
+        self.result = row._app
+
+
+# ---------------------------------------------------------------- 生效引擎
+class Apply:
+    """把改动攒起来,停手 350ms 后写盘 + 通知 Dock。"""
+
+    def __init__(self, cfg, status_cb):
+        self.cfg = cfg
+        self.status_cb = status_cb
+        self.dirty = set()
+        self._source = None
+        self._last = 0.0
+
+    def mark(self, path, value):
+        set_path(self.cfg, path, value)
+        self.dirty.add(path)
+        if self._source is not None:
+            GLib.source_remove(self._source)      # 重置尾沿计时
+        self._source = GLib.timeout_add(APPLY_MS, self._fire)
+
+    def _fire(self, immediate=False):
+        self._source = None
+        now = GLib.get_monotonic_time() / 1000.0
+        wait = MIN_GAP_MS - (now - self._last)
+        if wait > 0 and not immediate:
+            self._source = GLib.timeout_add(int(wait), self._fire)
+            return False
+        self._last = now
+        try:
+            save_paths(self.cfg, self.dirty)
+        except Exception as e:
+            self.status_cb(f"保存失败:{e}")
+            return False
+        self.status_cb("已应用" if signal_dock() else "已保存(Dock 没在运行?)")
+        return False
+
+    def flush(self):
+        if self._source is not None:
+            GLib.source_remove(self._source)
+            self._source = None
+        if self.dirty:
+            self._fire(immediate=True)
+
+
+# ---------------------------------------------------------------- 主窗口
+class Window(Gtk.Window):
+    def __init__(self, cfg, broken_note=None):
+        super().__init__(title="Dock 设置")
+        self.set_default_size(640, 780)
+        self.set_border_width(0)
+
+        self.cfg = cfg
+        self.rows = []          # 供「参数全部重置」用
+        self.items_box = None
+        self._status_src = None
+
+        self.apply = Apply(cfg, self.set_status)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.add(outer)
+
+        if broken_note:
+            banner = Gtk.Label(label=broken_note, xalign=0)
+            banner.get_style_context().add_class("status")
+            banner.set_line_wrap(True)
+            banner.set_margin_start(20)
+            banner.set_margin_end(20)
+            banner.set_margin_top(10)
+            outer.pack_start(banner, False, False, 0)
+
+        sw = Gtk.ScrolledWindow()
+        sw.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        sw.set_shadow_type(Gtk.ShadowType.NONE)
+        outer.pack_start(sw, True, True, 0)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        body.set_margin_top(6)
+        body.set_margin_bottom(14)
+        sw.add(body)
+
+        self._build_items_section(body)
+        for title, fields in SECTIONS:
+            self._build_section(body, title, fields)
+        self._build_colors(body)
+
+        outer.pack_start(Gtk.Separator(), False, False, 0)
+        outer.pack_start(self._build_bottom_bar(), False, False, 0)
+
+        self.connect("destroy", lambda *_: self.apply.flush())
+
+    # ---- 构建
+    def _card(self, parent, title):
+        parent.pack_start(section_label(title), False, False, 0)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        card.get_style_context().add_class("card")
+        parent.pack_start(card, False, False, 0)
+        return card
+
+    @staticmethod
+    def _add_row(card, widget):
+        if card.get_children():
+            card.pack_start(Gtk.Separator(), False, False, 0)
+        card.pack_start(widget, False, False, 0)
+
+    def _build_section(self, parent, title, fields):
+        card = self._card(parent, title)
+        for label, path, kind, rng, desc in fields:
+            value = get_path(self.cfg, path)
+            default = default_of(path)
+            if kind == "bool":
+                row = BoolRow(label, path, desc, self.apply.mark, value, default)
+            elif kind == "enum":
+                row = EnumRow(label, path, rng, desc, self.apply.mark, value, default)
+            else:
+                row = ValueRow(label, path, kind, rng, desc, self.apply.mark, value, default)
+            self.rows.append(row)
+            self._add_row(card, row)
+
+    def _build_colors(self, parent):
+        card = self._card(parent, "颜色")
+        for label, path, alpha_path in COLOR_SECTION:
+            row = ColorRow(label, path, alpha_path, self.apply.mark, self.cfg)
+            self.rows.append(row)
+            self._add_row(card, row)
+
+    def _build_items_section(self, parent):
+        parent.pack_start(section_label("Dock 图标(常驻)"), False, False, 0)
+        self.items_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.items_card.get_style_context().add_class("card")
+        parent.pack_start(self.items_card, False, False, 0)
+        self._fill_items()
+
+    def _fill_items(self):
+        for ch in self.items_card.get_children():
+            self.items_card.remove(ch)
+        items = self.cfg.get("items", [])
+        trim = self.cfg.get("trim_icons", True)
+        for i, item in enumerate(items):
+            if self.items_card.get_children():
+                self.items_card.pack_start(Gtk.Separator(), False, False, 0)
+            self.items_card.pack_start(self._item_row(i, item, len(items), trim), False, False, 0)
+        if self.items_card.get_children():
+            self.items_card.pack_start(Gtk.Separator(), False, False, 0)
+        self.items_card.pack_start(self._add_row_widget(), False, False, 0)
+        self.items_card.show_all()
+
+    def _item_row(self, i, item, n, trim):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.get_style_context().add_class("row")
+
+        try:
+            pb = load_icon(item, 26, trim)     # 和 Dock 用同一个函数 → 预览像素级一致
+        except Exception:
+            pb = placeholder_icon(item.get("name", "?"), 26)
+        img = Gtk.Image.new_from_pixbuf(pb)
+        img.set_size_request(26, 26)
+        row.pack_start(img, False, False, 0)
+
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        lbl = Gtk.Label(label=item.get("name", "?"), xalign=0)
+        lbl.get_style_context().add_class("name")
+        text.pack_start(lbl, False, False, 0)
+        sub = Gtk.Label(label=item.get("command", ""), xalign=0)
+        sub.get_style_context().add_class("dim")
+        sub.set_ellipsize(Pango.EllipsizeMode.END)
+        sub.set_max_width_chars(40)
+        text.pack_start(sub, False, False, 0)
+        row.pack_start(text, True, True, 0)
+
+        def btn(icon_name, tip, cb, sensitive=True):
+            b = Gtk.Button.new_from_icon_name(icon_name, Gtk.IconSize.BUTTON)
+            b.get_style_context().add_class("flat")
+            b.set_tooltip_text(tip)
+            b.set_sensitive(sensitive)
+            b.set_valign(Gtk.Align.CENTER)
+            b.connect("clicked", cb)
+            row.pack_start(b, False, False, 0)
+            return b
+
+        btn("document-open-symbolic", "更换图标", lambda *_: self._choose_icon(item))
+        if item.get("icon"):
+            btn("edit-undo-symbolic", "恢复应用图标", lambda *_: self._change_icon(item, None))
+        btn("go-up-symbolic", "上移", lambda *_: self._move_item(i, -1), i > 0)
+        btn("go-down-symbolic", "下移", lambda *_: self._move_item(i, 1), i < n - 1)
+        btn("edit-delete-symbolic", "从 Dock 移除", lambda *_: self._remove_item(i))
+        return row
+
+    def _add_row_widget(self):
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        row.get_style_context().add_class("row")
+        b = Gtk.Button(label="＋ 添加应用…")
+        b.get_style_context().add_class("flat")
+        b.connect("clicked", self._add_app)
+        row.pack_start(b, False, False, 0)
+        hint = Gtk.Label(label="选择已安装的应用", xalign=0)
+        hint.get_style_context().add_class("dim")
+        row.pack_start(hint, False, False, 0)
+        return row
+
+    def _build_bottom_bar(self):
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        bar.set_border_width(10)
+        bar.set_margin_start(8)
+        bar.set_margin_end(8)
+
+        self.status_lbl = Gtk.Label(label="", xalign=0)
+        self.status_lbl.get_style_context().add_class("status")
+        bar.pack_start(self.status_lbl, True, True, 0)
+
+        reload_btn = Gtk.Button(label="重新载入")
+        reload_btn.get_style_context().add_class("flat")
+        reload_btn.set_tooltip_text("丢弃未保存的改动,从 dock.json 重新读一遍")
+        reload_btn.connect("clicked", lambda *_: self.reload_from_disk())
+        bar.pack_start(reload_btn, False, False, 0)
+
+        reset_all = Gtk.Button(label="参数重置")
+        reset_all.get_style_context().add_class("flat")
+        reset_all.set_tooltip_text("把所有参数恢复默认值(Dock 里的图标不动)")
+        reset_all.connect("clicked", lambda *_: self.reset_all())
+        bar.pack_start(reset_all, False, False, 0)
+
+        return bar
+
+    # ---- 行为
+    def _clear_status(self):
+        self.status_lbl.set_text("")
+        self._status_src = None
+        return False
+
+    def set_status(self, text):
+        if self._status_src is not None:
+            GLib.source_remove(self._status_src)
+            self._status_src = None
+        self.status_lbl.set_text(text)
+        if text:
+            self._status_src = GLib.timeout_add(2500, self._clear_status)
+
+    def _edit_items(self, change, status):
+        try:
+            with _mod.config_edit() as cfg:
+                change(cfg["items"])
+                fresh = cfg["items"]
+        except (OSError, ValueError) as exc:
+            self.set_status(f"保存失败：{exc}")
+            return
+        self.cfg["items"] = fresh
+        self._fill_items()
+        signal_dock()
+        self.set_status(status)
+
+    def _move_item(self, i, delta):
+        items = self.cfg["items"]
+        source, target = items[i], items[i + delta]
+
+        def move(fresh):
+            if source in fresh and target in fresh:
+                fresh.remove(source)
+                fresh.insert(fresh.index(target) + int(delta > 0), source)
+
+        self._edit_items(move, "图标顺序已保存")
+
+    def _remove_item(self, i):
+        item = self.cfg["items"][i]
+
+        def remove(fresh):
+            if item in fresh:
+                fresh.remove(item)
+
+        self._edit_items(remove, f"已移除 {item.get('name', '应用')}")
+
+    def _change_icon(self, item, path):
+        def change(fresh):
+            if item in fresh:
+                fresh[fresh.index(item)]["icon"] = path
+
+        self._edit_items(change, "图标已更新")
+
+    def _choose_icon(self, item):
+        dialog = Gtk.FileChooserDialog(title="选择 Dock 图标", transient_for=self,
+                                       action=Gtk.FileChooserAction.OPEN)
+        dialog.add_button("取消", Gtk.ResponseType.CANCEL)
+        dialog.add_button("使用图标", Gtk.ResponseType.OK)
+        images = Gtk.FileFilter()
+        images.set_name("图片（PNG、SVG、XPM 等）")
+        images.add_pixbuf_formats()
+        dialog.add_filter(images)
+        picked = dialog.get_filename() if dialog.run() == Gtk.ResponseType.OK else None
+        dialog.destroy()
+        if picked:
+            pb = _mod.resolve_icon(picked, 96)
+            if pb is None or _mod._alpha_bbox(pb) is None:
+                self.set_status("这张图片无法读取或没有可见内容")
+                return
+            self._change_icon(item, picked)
+
+    def _add_app(self, *_):
+        pinned = self.cfg["items"]
+        ids = {i.get("desktop_id") for i in pinned}
+        aliases = set().union(*(_mod.item_aliases(i) for i in pinned))
+        options = []
+        for app in _mod.desktop_apps():
+            item = _mod.desktop_item(app)
+            if item["desktop_id"] not in ids and not (_mod.item_aliases(item) & aliases):
+                options.append(item)
+        dlg = AppChooser(self, options)
+        resp = dlg.run()
+        picked = dlg.result
+        dlg.destroy()
+        if resp == Gtk.ResponseType.OK and picked:
+            def append(fresh):
+                if not any(_mod.item_key(i) == _mod.item_key(picked) for i in fresh):
+                    fresh.append(picked)
+            self._edit_items(append, f"已添加 {picked['name']}")
+
+    def reload_from_disk(self):
+        """从磁盘重读,并把所有控件刷成新值(刷值期间不发通知)。"""
+        self.apply.dirty.clear()
+        if self.apply._source is not None:
+            GLib.source_remove(self.apply._source)
+            self.apply._source = None
+        try:
+            new = load_merged()
+        except Exception as e:
+            self.set_status(f"读取失败:{e}")
+            return
+        self.cfg.clear()
+        self.cfg.update(new)
+        self.apply.cfg = self.cfg
+        for row in self.rows:
+            path = getattr(row, "path", None)
+            if not path:
+                continue
+            if hasattr(row, "set_color"):          # ColorRow 的接口不一样
+                row.set_color(str(get_path(self.cfg, path) or "#ffffff"))
+                ap = getattr(row, "alpha_path", None)
+                if ap:
+                    row.set_alpha(float(get_path(self.cfg, ap)))
+            else:
+                row.set_value(get_path(self.cfg, path))
+        self._fill_items()
+        self.set_status("已从磁盘重载")
+
+    def reset_all(self):
+        for row in self.rows:
+            path = getattr(row, "path", None)
+            if not path:
+                continue
+            d = default_of(path)
+            if hasattr(row, "set_color"):
+                row.set_color(str(d))
+                self.apply.mark(path, str(d))
+            else:
+                row.set_value(d, notify=True)
+            ap = getattr(row, "alpha_path", None)
+            if ap:
+                da = default_of(ap)
+                row.set_alpha(da)
+                self.apply.mark(ap, da)
+        self.set_status("参数已重置为默认(图标保留)")
+
+
+# ---------------------------------------------------------------- 入口
+def main():
+    # WM_CLASS —— mlvwm 靠它识别窗口(替代已废弃的 set_wmclass)
+    GLib.set_prgname("macdock-gui")
+    Gdk.set_program_class("MacDock")
+    install_excepthook()
+
+    app = Gtk.Application(application_id="org.classiclayout.DockSettings")
+
+    def activate(application):
+        global _WIN
+        existing = application.get_active_window()
+        if existing is not None:
+            existing.present()
+            return
+        install_css()
+        note = None
+        try:
+            cfg = load_merged()
+        except (OSError, ValueError) as exc:
+            cfg = copy.deepcopy(DEFAULTS)
+            note = f"无法读取 dock.json：{exc}。当前显示默认值，请先修复配置文件。"
+        _WIN = Window(cfg, note)
+        application.add_window(_WIN)
+        _WIN.show_all()
+
+    app.connect("activate", activate)
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    main()

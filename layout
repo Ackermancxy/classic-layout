@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Install a self-contained layout under the current user's home."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+
+SOURCE = Path(__file__).resolve().parent
+BASE = Path.home() / ".local/share/classic-layout"
+CURRENT = BASE / "current"
+STATE = BASE / "versions.json"
+FILES = {
+    "wm": ["bin/classic-session", "bin/classic-corner", "bin/mlvwm-send-workspace", "config/menu", "config/windows.xpm"],
+    "dock": ["bin/macdock", "bin/macdock-gui"],
+    "apps": ["bin/mlvwm-app-menu"],
+    "tray": ["bin/classic-tray", "config/tray"],
+    "spaces": [], "clock": [], "battery": [],
+}
+PROFILES = {"full": list(FILES), "dock": ["dock", "apps"],
+            "panel": ["clock", "battery", "spaces", "tray", "apps"]}
+
+
+def selection(raw):
+    parts = set(PROFILES.get(raw, raw.split(",")))
+    if parts - FILES.keys():
+        sys.exit("Choose full, dock, panel or a comma list of " + ",".join(FILES))
+    if parts & {"wm", "dock"}:
+        parts.add("apps")
+    return sorted(parts)
+
+
+def check(parts):
+    cmds = set()
+    modules = set()
+    if "dock" in parts:
+        cmds.update(["xprop", "xdotool"])
+        modules.update(["PIL.Image", "cairo"])
+    if "apps" in parts:
+        modules.add("gi")
+    if "wm" in parts:
+        cmds.update("xmkmf make patch tar sha256sum xterm xprop xwininfo xdotool xdg-open xsetroot".split())
+    if "tray" in parts:
+        cmds.add("stalonetray")
+    if set(parts) - {"dock", "apps"}:
+        cmds.update(["gcc", "pkg-config"])
+    missing = [name for name in sorted(cmds) if not shutil.which(name)]
+    for name in sorted(modules):
+        probe = "import " + name
+        if name == "gi":
+            probe += "; gi.require_version('Gtk','3.0'); from gi.repository import Gtk,GioUnix,GLibUnix"
+        if sp.call([sys.executable, "-c", probe], stdout=sp.DEVNULL, stderr=sp.DEVNULL):
+            missing.append("Python: " + name)
+    libs = {"wm":"x11 xpm xmu xt xrandr", "tray":"x11 xcomposite xext",
+            "spaces":"gtk+-3.0 x11", "clock":"x11", "battery":"x11"}
+    if shutil.which("pkg-config"):
+        for lib in sorted(set(" ".join(libs.get(p, "") for p in parts).split())):
+            if sp.call(["pkg-config", "--exists", lib]):
+                missing.append(lib)
+    if missing:
+        sys.exit("Missing dependencies: " + ", ".join(missing))
+    print("Dependencies OK. Optional:", *(f"{x}={'yes' if shutil.which(x) else 'no'}"
+                                          for x in ("picom", "snixembed", "hsetroot")))
+
+
+def manifest(root):
+    data = {}
+    for file in sorted(root.rglob("*")):
+        if file.is_symlink() or not (file.is_dir() or file.is_file()):
+            sys.exit("Unexpected object: " + str(file))
+        if file.is_file():
+            data[str(file.relative_to(root))] = hashlib.sha256(file.read_bytes()).hexdigest()
+    return data
+
+
+def verify(record):
+    name = record["name"]
+    if not name.startswith("v0.") or Path(name).name != name:
+        sys.exit("Invalid installation record")
+    directory = BASE / name
+    if directory.is_symlink() or not directory.is_dir() or manifest(directory) != record["files"]:
+        sys.exit(f"Modified installation preserved: {directory}")
+
+
+def activate(records):
+    tmp = BASE / ".new-link"
+    tmp.symlink_to(records[-1]["name"])
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=BASE, delete=False) as fp:
+            json.dump(records, fp, indent=2)
+        os.replace(fp.name, STATE)
+        os.replace(tmp, CURRENT)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=["check", "plan", "install", "update", "verify", "rollback", "uninstall"])
+    p.add_argument("--profile", help="full, dock, panel or comma-separated component names")
+    p.add_argument("--source", type=Path, help="official mlvwm-0.9.4.tar.gz")
+    args = p.parse_args()
+    if BASE.is_symlink() or STATE.is_symlink():
+        sys.exit("Refusing a redirected installation directory or state file")
+    read_only = args.action in ("check", "plan", "verify")
+    if not read_only:
+        if os.geteuid() == 0:
+            sys.exit("Run as your regular user, without sudo.")
+        BASE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = os.open(BASE, os.O_RDONLY)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    records = json.loads(STATE.read_text()) if STATE.exists() else []
+    if records:
+        if not CURRENT.is_symlink() or os.readlink(CURRENT) != records[-1]["name"]:
+            sys.exit("Installation pointer changed. Nothing overwritten.")
+    elif CURRENT.exists() or CURRENT.is_symlink():
+        sys.exit("Unmanaged current path. Nothing overwritten.")
+    parts = selection(args.profile or (",".join(records[-1]["parts"]) if records else "full"))
+    print(args.action, ", ".join(parts), "→", CURRENT, flush=True)
+    if args.action == "plan":
+        print("Copies:", *(file for part in parts for file in FILES[part]))
+        print("Builds:", *(part for part in parts if part not in ("apps", "dock")))
+        return
+    if args.action in ("verify", "rollback", "uninstall", "update") and not records:
+        sys.exit("Nothing installed")
+    if args.action == "verify":
+        verify(records[-1])
+        print("Active installation matches its manifest.")
+        return
+    if args.action == "uninstall":
+        for record in records:
+            verify(record)
+        CURRENT.unlink()
+        for record in records:
+            shutil.rmtree(BASE / record["name"])
+        STATE.unlink()
+        print("Removed managed versions. Dock preferences and unrelated files retained.")
+        return
+    if args.action == "rollback":
+        if len(records) < 2:
+            sys.exit("No previous version")
+        verify(records[-2])
+        records[-1], records[-2] = records[-2], records[-1]
+        activate(records)
+        return
+    check(parts)
+    if args.action == "check":
+        return
+    env = os.environ.copy()
+    if "wm" in parts:
+        if not args.source or not args.source.is_file():
+            sys.exit("Provide --source /path/to/mlvwm-0.9.4.tar.gz")
+        env["MLVWM_TAR"] = str(args.source.resolve())
+    stage = Path(tempfile.mkdtemp(prefix="v0.1.0-", dir=BASE))
+    try:
+        (stage / "bin").mkdir()
+        (stage / "config").mkdir()
+        for part in parts:
+            for file in FILES[part]:
+                shutil.copy2(SOURCE / file, stage / file)
+        native = [part for part in parts if part not in ("dock", "apps")]
+        if native:
+            sp.run(["bash", "build", stage / "bin", *native], cwd=SOURCE, env=env, check=True)
+        new = {"name": stage.name, "parts": parts, "files": manifest(stage)}
+        if records and records[-1]["files"] == new["files"]:
+            verify(records[-1])
+            print("Already current")
+            return
+        activate(records + [new])
+        print("Ready:", CURRENT / "bin")
+    finally:
+        if CURRENT.resolve() != stage:
+            shutil.rmtree(stage)
+
+
+if __name__ == "__main__":
+    main()

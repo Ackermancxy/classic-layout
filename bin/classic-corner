@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Optional top-left dwell shortcut for the workspace overview."""
+import subprocess
+from pathlib import Path
+
+import gi
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gdk, GLib
+
+pointer = Gdk.Display.get_default().get_default_seat().get_pointer()
+count = 0
+
+
+def tick():
+    global count
+    _, x, y = pointer.get_position()
+    count = count + 1 if x < 3 and y < 3 else 0
+    if count == 5:
+        subprocess.Popen([Path(__file__).resolve().with_name("mlvwm-spaces"), "overview"])
+    return True
+
+
+GLib.timeout_add(90, tick)
+GLib.MainLoop().run()

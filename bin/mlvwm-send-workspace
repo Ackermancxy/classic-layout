@@ -1,0 +1,12 @@
+#!/bin/sh
+# mlvwm may leave _NET_ACTIVE_WINDOW pointing to the previous desktop.
+case "${1:-}" in
+    0|1|2|3) target=$1 ;;
+    *) exit 2 ;;
+esac
+window=$(xdotool getactivewindow 2>/dev/null) || exit 0
+current=$(xdotool get_desktop) || exit 1
+[ "$current" != "$target" ] || exit 0
+[ "$(xdotool get_desktop_for_window "$window" 2>/dev/null)" = "$current" ] || exit 0
+LC_ALL=C xwininfo -id "$window" 2>/dev/null | grep -q 'Map State: IsViewable' || exit 0
+exec xdotool set_desktop_for_window "$window" "$target"

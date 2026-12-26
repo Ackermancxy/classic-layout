@@ -1,0 +1,2 @@
+src/layout.patch -text -whitespace
+*.png binary

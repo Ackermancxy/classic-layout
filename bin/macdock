@@ -1,0 +1,1793 @@
+#!/usr/bin/env python3
+# macdock —— 固定在屏幕底部的 Dock,为 mlvwm 定制。
+#
+# === 外形:Apple squircle ===
+# 五次超椭圆 |x/R|^n + |y/R|^n = 1(n≈5,圆角占短边 0.22~0.26),曲率连续。
+# cairo 采样细密折线 → 抗锯齿。前提是有合成器(没有的话窗口不能真透明)。
+#
+# === 动效(参照 Apple HIG「Motion」)===
+# · "motion that follows people's gestures" —— 光标位置走一个快速平滑(每帧收敛 35%,
+#   时间常数约 50ms),既跟手又不跳变;停手即静止。
+# · "brief and precise" —— 只有需要时才跑动画循环,静止后立刻停掉,不空转。
+#
+# === 图标层是自绘的 ===
+# 不用 GTK 控件布局,因为放大的图标必须**溢出到白条外面**(控件做不到)。
+# 每个图标预先裁掉透明边距、缩放到最大尺寸,并把**投影直接烘进 pixbuf**,
+# 所以每帧每个图标只需一次 cairo 绘制,放大时才不卡。
+#
+# 用法: macdock [--restart|--kill|--dump];改配置后 `kill -USR1 <pid>` 重载。
+# 配置: ~/.config/classic-layout/dock.json(设置面板:macdock-gui)
+
+import os, sys, json, math, shlex, signal, hashlib, subprocess
+import fcntl, shutil
+import re
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('GioUnix', '2.0')
+gi.require_version('GLibUnix', '2.0')
+gi.require_version('Gdk', '3.0')
+gi.require_version('GdkPixbuf', '2.0')
+gi.require_version('Pango', '1.0')
+gi.require_version('PangoCairo', '1.0')
+from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Pango, PangoCairo, Gio, GioUnix, GLibUnix
+import cairo
+
+HOME = os.path.expanduser('~')
+CONF_PATH = os.path.join(HOME, '.config/classic-layout/dock.json')
+HERE = os.path.dirname(os.path.realpath(__file__))
+RUNTIME = os.path.join(GLib.get_user_runtime_dir(), "classic-layout")
+os.makedirs(RUNTIME, mode=0o700, exist_ok=True)
+PIDFILE = os.path.join(RUNTIME, hashlib.sha256(os.getenv("DISPLAY","").encode()).hexdigest()[:16]+".pid")
+os.environ["PATH"] = HERE + os.pathsep + os.environ.get("PATH",os.defpath)
+CONFIG_VERSION = 18
+
+ICON_DIRS = [
+    '/usr/share/icons/AdwaitaLegacy/48x48/legacy',
+    '/usr/share/icons/hicolor/256x256/apps', '/usr/share/icons/hicolor/128x128/apps',
+    '/usr/share/icons/hicolor/96x96/apps',  '/usr/share/icons/hicolor/64x64/apps',
+    '/usr/share/icons/hicolor/48x48/apps',  '/usr/share/icons/hicolor/scalable/apps',
+    '/usr/share/pixmaps', os.path.join(HOME, '.local/share/icons/hicolor/128x128/apps'),
+
+]
+
+def _mk(name, command, icon=None, candidates=(), tip=None, match=None):
+    return {"name": name, "command": command, "icon": icon,
+            "candidates": list(candidates), "tooltip": tip or name, "match": match}
+
+DEFAULT_CONFIG = {
+    "config_version": CONFIG_VERSION,
+
+    # —— 尺寸 ——
+    "icon_height": 40,        # 图标静止高度(裁掉透明边距后的可见高度)
+    "cell_gap": 10,           # 图标之间的间距
+    "bar_padding": 6,         # 白条内边距
+    "dot_area": 7,            # 白条底部留给圆点的高度
+    "margin_bottom": 14,      # 距屏幕底部
+    "trim_icons": True,       # 裁掉图标四周的透明边距(否则视觉大小不一)
+
+    # —— 外形 ——
+    "exponent": 5.0,
+    "corner_ratio": 0.26,
+    "curve_steps": 96,
+
+    # —— 放大镜 ——
+    "magnify": True,
+    "mag_max_scale": 1.55,
+    "mag_radius": 2.4,        # 影响范围(以平均图标宽度为单位)
+    "anim_follow": 0.18,      # 跟随光标:每帧收敛比例(越大越跟手,越小越悠)
+    "anim_leave": 0.10,       # 鼠标移开后缩回去的速度(越大越快)
+    "bar_stretch": True,      # 白条随放大伸缩(否则图标会戳出条外)
+
+    # —— 光标 ——
+    # 窗口不设光标的话,X 会回落到 root 的光标(通常为 X 形光标)
+    "cursor_theme": "Adwaita",  # 光标主题(装在 ~/.local/share/icons/ 里的名字)
+    "cursor": "default",      # 在 Dock 空白处:default=普通箭头,pointer=手型
+    "cursor_icon": "pointer", # 悬停在图标上:pointer=手型;留空则同 cursor
+
+    # —— 自动隐藏 ——
+    "autohide": False,         # 不用时自动缩到屏幕外,光标靠近底边再升上来
+    "autohide_trigger": 4,    # 光标进到屏幕底部这么多像素内就升上来
+    "autohide_delay": 600,    # 光标离开后多久开始缩下去(ms)
+    "autohide_poll_ms": 60,   # 指针轮询间隔(隐藏时窗口收不到事件,只能轮询)
+
+    # —— 运行中圆点 ——
+    "dot_enabled": True,
+    "dot_radius": 1.8,
+    "dot_offset_x": 0.0,
+    "dot_offset_y": 6.0,      # 距图标底边
+
+    # —— 合成器 / 投影 ——
+    "use_compositor": True,
+    "auto_start_compositor": False,
+    "shadow_blur": 16.0,
+    "shadow_alpha": 0.30,
+    "shadow_offset": 5.0,
+    "shadow_margin": 24,
+
+    "icon_shadow_blur": 2.0,
+    "icon_shadow_alpha": 0.25,
+    "icon_shadow_offset": 1.0,
+
+    # —— 配色 ——
+    "colors": {
+        "bar":            "#ffffff",
+        "bar_alpha":      0.72,
+        "bar_edge":       "#000000",
+        "bar_edge_alpha": 0.10,
+        "bar_hi":         "#ffffff",
+        "bar_hi_alpha":   0.85,
+        "dot":            "#3c3c43",
+        "tip_bg":         "#1b1b21",
+        "tip_bg_alpha":   0.92,
+        "tip_fg":         "#e8e8ec",
+    },
+
+    "full_width": False,
+    "position": "bottom",     # bottom / left / right —— 停靠在屏幕哪条边
+    "margin_side": 14,        # 左右停靠时距屏幕边的距离(margin_bottom 管底部)
+    "tooltips": True,
+    "raise_interval_ms": 1500,
+
+    # —— 没钉进 Dock 的应用,跑起来时临时补一个图标(像 macOS)——
+    "show_running": True,
+    "temp_gap": 18,           # 临时图标那一组前面多留的空隙
+
+    "glass_sampling": False,
+    "items": [_mk(label, cmd, icon=icon, match=cmd) for label,cmd,icon in (
+        ("Files","pcmanfm","system-file-manager"),
+        ("Terminal","xterm","utilities-terminal"),
+        ("Browser","firefox","web-browser"),
+        ("Applications","mlvwm-app-menu","view-app-grid"),
+        ("Dock","macdock-gui","preferences-desktop"),
+    ) if shutil.which(cmd) or os.path.isfile(os.path.join(HERE,cmd))],
+}
+
+
+# ---------------------------------------------------------------- 配置
+def deep_merge(base, over):
+    out = dict(base)
+    for k, v in (over or {}).items():
+        out[k] = deep_merge(base[k], v) if isinstance(v, dict) and isinstance(base.get(k), dict) else v
+    return out
+
+def read_config():
+    try:
+        with open(CONF_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("配置文件必须是 JSON 对象")
+    return data
+
+
+def load_config():
+    cfg = deep_merge(DEFAULT_CONFIG, read_config())
+    cfg["config_version"] = CONFIG_VERSION
+    if (not isinstance(cfg["items"], list)
+            or any(not isinstance(i, dict) for i in cfg["items"])):
+        raise ValueError("Dock 图标配置必须是对象列表")
+    if not isinstance(cfg["colors"], dict):
+        raise ValueError("Dock 配色配置必须是对象")
+    for key, default in DEFAULT_CONFIG.items():
+        value = cfg[key]
+        if type(default) in (int, float):
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"{key} 必须是数字")
+            if type(default) is int:
+                cfg[key] = int(value)
+    if (not 1 <= cfg["icon_height"] <= 256 or not 1 <= cfg["mag_max_scale"] <= 4
+            or not 2 <= cfg["curve_steps"] <= 300 or cfg["exponent"] <= 0
+            or min(cfg["cell_gap"], cfg["temp_gap"], cfg["bar_padding"], cfg["dot_area"],
+                   cfg["shadow_margin"], cfg["icon_shadow_blur"], cfg["icon_shadow_offset"]) < 0):
+        raise ValueError("Dock 的尺寸、曲线或放大倍数超出支持范围")
+    if cfg["position"] not in ("bottom", "left", "right"):
+        raise ValueError("Dock 位置必须是底部、左侧或右侧")
+    for key, default in DEFAULT_CONFIG["colors"].items():
+        value = cfg["colors"][key]
+        if isinstance(default, str):
+            if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+                raise ValueError(f"colors.{key} 应为六位十六进制颜色")
+        elif type(value) not in (float, int) or not 0 <= value <= 1:
+            raise ValueError(f"colors.{key} 应在 0 和 1 之间")
+    return cfg
+
+
+@contextmanager
+def config_edit():
+    directory = os.path.dirname(CONF_PATH)
+    os.makedirs(directory, exist_ok=True)
+    with open(CONF_PATH + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cfg = load_config()
+        yield cfg
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                         delete=False) as f:
+            tmp = f.name
+            try:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(tmp, CONF_PATH)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+
+
+# ---------------------------------------------------------------- 基础
+def hex_rgb(s):
+    s = s.lstrip('#')
+    return (int(s[0:2], 16) / 255, int(s[2:4], 16) / 255, int(s[4:6], 16) / 255)
+
+def rgba(spec, alpha=1.0):
+    r, g, b = hex_rgb(spec)
+    return (r, g, b, float(alpha))
+
+def squircle_path(cr, x, y, w, h, n=5.0, r_ratio=0.26, steps=96):
+    """超椭圆连续圆角。"""
+    r = max(1.0, min(w, h) * r_ratio)
+    def corner(cx, cy, ax, ay, bx, by):
+        for i in range(steps + 1):
+            th = (i / steps) * (math.pi / 2)
+            u = math.cos(th) ** (2.0 / n)
+            v = math.sin(th) ** (2.0 / n)
+            cr.line_to(cx + r * (ax * u + bx * v), cy + r * (ay * u + by * v))
+    cr.move_to(x + r, y)
+    cr.line_to(x + w - r, y);        corner(x + w - r, y + r,      0, -1,  1,  0)
+    cr.line_to(x + w, y + h - r);    corner(x + w - r, y + h - r,  1,  0,  0,  1)
+    cr.line_to(x + r, y + h);        corner(x + r,     y + h - r,  0,  1, -1,  0)
+    cr.line_to(x, y + r);            corner(x + r,     y + r,     -1,  0,  0, -1)
+    cr.close_path()
+
+def _box_blur(buf, w, h, r, passes=2):
+    r = int(round(r))
+    if r < 1:
+        return buf
+    for _ in range(passes):
+        out = bytearray(len(buf))
+        for y in range(h):
+            row = y * w
+            for x in range(w):
+                lo, hi = max(0, x - r), min(w, x + r + 1)
+                out[row + x] = sum(buf[row + lo:row + hi]) // (hi - lo)
+        buf = out
+        out = bytearray(len(buf))
+        for y in range(h):
+            lo, hi = max(0, y - r), min(h, y + r + 1)
+            for x in range(w):
+                out[y * w + x] = sum(buf[k * w + x] for k in range(lo, hi)) // (hi - lo)
+        buf = out
+    return buf
+
+def make_dock_shadow(w, h, n, r_ratio, steps, offset, blur_r, scale=2, dx=0.0):
+    """Blur with a transparent margin on all four sides, including the offset."""
+    from PIL import Image, ImageFilter
+    pad = math.ceil((max(abs(dx),abs(offset)) + 2*blur_r + 2)/scale)
+    sw,sh = math.ceil(w/scale)+2*pad, math.ceil(h/scale)+2*pad
+    surf = cairo.ImageSurface(cairo.FORMAT_A8,sw,sh)
+    sc = cairo.Context(surf)
+    sc.translate(pad,pad)
+    sc.scale(1/scale,1/scale)
+    squircle_path(sc,dx,offset,w,h,n,r_ratio,steps)
+    sc.set_source_rgba(0,0,0,1)
+    sc.fill()
+    surf.flush()
+    stride=surf.get_stride()
+    im=Image.frombytes("L",(sw,sh),bytes(surf.get_data()),"raw","L",stride)
+    blurred=im.filter(ImageFilter.GaussianBlur(max(0,blur_r*.55/scale)))
+    surf.get_data()[:]=blurred.tobytes("raw","L",stride)
+    surf.mark_dirty()
+    return surf,scale,pad
+
+
+# ---------------------------------------------------------------- 图标处理
+def icon_specs(item):
+    candidates = item.get("candidates") or []
+    if isinstance(candidates, str):
+        candidates = [candidates]
+    return tuple(s for s in (item.get("icon"), *candidates) if isinstance(s, str) and s)
+
+
+def resolve_icon(spec, size, literal_first=False):
+    path = os.path.expanduser(spec)
+    if "/" in path:
+        try:
+            return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, True)
+        except GLib.Error:
+            return None
+
+    name, ext = os.path.splitext(spec)
+    if ext.lower() not in (".png", ".svg", ".xpm", ".jpg", ".jpeg", ".webp"):
+        name = spec
+    paths = (os.path.join(directory, spec) for directory in ICON_DIRS)
+    theme = Gtk.IconTheme.get_default()
+    if theme is not None and not literal_first:
+        try:
+            return theme.load_icon(name, size, Gtk.IconLookupFlags.FORCE_SIZE)
+        except GLib.Error:
+            pass
+    for path in paths:
+        if os.path.isfile(path):
+            try:
+                return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, True)
+            except GLib.Error:
+                pass
+    return None
+
+
+def placeholder_icon(name, size):
+    h = int(hashlib.md5(name.encode()).hexdigest()[:6], 16)
+    r, g, b = (h >> 16) & 0xFF, (h >> 8) & 0xFF, h & 0xFF
+    r, g, b = 60 + r * 150 // 255, 60 + g * 150 // 255, 60 + b * 150 // 255
+    pb = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, size, size)
+    pb.fill((r << 24) | (g << 16) | (b << 8) | 0xFF)
+    return pb
+
+def _alpha_bbox(pixbuf, thr=16):
+    w, h = pixbuf.get_width(), pixbuf.get_height()
+    if not pixbuf.get_has_alpha():
+        return 0, 0, w, h
+    raw, stride = pixbuf.get_pixels(), pixbuf.get_rowstride()
+    x0, y0, x1, y1 = w, h, -1, -1
+    for y in range(h):
+        row = raw[y * stride + 3:y * stride + 4 * w:4]
+        for x, alpha in enumerate(row):
+            if alpha > thr:
+                x0, y0, x1, y1 = min(x, x0), min(y, y0), max(x, x1), y
+    if x1 < 0:
+        return None
+    return x0, y0, x1 - x0 + 1, y1 - y0 + 1
+
+
+def load_icon(item, target_h, trim=True):
+    """自定义图标、主题、程序图标依次回退，图标按比例限制在单元内。"""
+    source_size = max(96, 2 * target_h)
+    specs = list(icon_specs(item))
+    specs.extend((None, "application-x-executable"))
+    for spec in specs:
+        if spec is None:
+            native = item.get("_window_icon")
+            if native is None:
+                continue
+            w, h, data = native
+            pb = GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(data),
+                                                 GdkPixbuf.Colorspace.RGB, True, 8, w, h, w * 4)
+        else:
+            literal = spec == item.get("icon") and spec.endswith((".xpm", ".png", ".svg"))
+            pb = resolve_icon(spec, source_size, literal)
+            if pb is None and literal:
+                pb = resolve_icon(spec, source_size)
+        if pb is None:
+            continue
+        if trim:
+            bbox = _alpha_bbox(pb)
+            if bbox is None:
+                continue
+            pb = pb.new_subpixbuf(*bbox)
+        w, h = pb.get_width(), pb.get_height()
+        scale = min(target_h / h, (target_h * 1.20) / w)
+        # Keep custom artwork intact. Provide a consistent tile for unframed app logos.
+        if not item.get("icon") and target_h >= 16:
+            return glass_tile(pb,target_h,item.get("match"))
+        return pb.scale_simple(max(1, round(w * scale)), max(1, round(h * scale)),
+                               GdkPixbuf.InterpType.HYPER)
+    return placeholder_icon(item.get("name", "?"), target_h)
+
+
+def glass_tile(pb, size, match):
+    surface=cairo.ImageSurface(cairo.FORMAT_ARGB32,size,size)
+    cr=cairo.Context(surface)
+    cr.scale(size/100,size/100)
+    squircle_path(cr,1,1,98,98,2.65,.32,26)
+    cr.clip()
+    base=cairo.LinearGradient(0,0,0,100)
+    colors=("#ffffff","#e9eff9")
+    for t,color in enumerate(colors): base.add_color_stop_rgb(t,*hex_rgb(color))
+    cr.set_source(base);cr.paint()
+    w,h=pb.get_width(),pb.get_height()
+    z=83/max(w,h)
+    cr.save();cr.translate(50,50);cr.scale(z,z)
+    Gdk.cairo_set_source_pixbuf(cr,pb,-w/2,-h/2);cr.paint();cr.restore()
+    squircle_path(cr,2,2,96,96,2.65,.32,26)
+    cr.set_source_rgba(1,1,1,.35);cr.set_line_width(2);cr.stroke()
+    return Gdk.pixbuf_get_from_surface(surface,0,0,size,size)
+
+
+def bake_icon(icon_pb, blur_r=2.0, alpha=0.25, offset=1.0):
+    """把图标和它自己的投影合成进一张带 alpha 的 pixbuf —— 每帧只需画一次。"""
+    pad = int(math.ceil(blur_r * 2 + offset + 2))
+    w = icon_pb.get_width() + 2 * pad
+    h = icon_pb.get_height() + 2 * pad
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    cr = cairo.Context(surf)
+    cr.set_antialias(cairo.ANTIALIAS_BEST)
+    iw, ih = icon_pb.get_width(), icon_pb.get_height()
+
+    if alpha > 0:
+        # 用图标 alpha 做模糊遮罩当投影
+        m = cairo.ImageSurface(cairo.FORMAT_ARGB32, iw, ih)
+        mc = cairo.Context(m)
+        Gdk.cairo_set_source_pixbuf(mc, icon_pb, 0, 0); mc.paint()
+        m.flush()
+        raw, stride = m.get_data(), m.get_stride()
+        a = bytearray(iw * ih)
+        for y in range(ih):
+            row, base = y * stride, y * iw
+            for x in range(iw):
+                a[base + x] = raw[row + x * 4 + 3]
+        a = _box_blur(a, iw, ih, blur_r)
+        s8 = (iw + 3) & ~3
+        padded = bytearray(s8 * ih)
+        for y in range(ih):
+            padded[y * s8:y * s8 + iw] = a[y * iw:(y + 1) * iw]
+        mask = cairo.ImageSurface.create_for_data(padded, cairo.FORMAT_A8, iw, ih, s8)
+        cr.save()
+        cr.translate(pad, pad + offset)
+        cr.set_source_rgba(0, 0, 0, alpha)
+        cr.mask_surface(mask, 0, 0)
+        cr.restore()
+
+    Gdk.cairo_set_source_pixbuf(cr, icon_pb, pad, pad)
+    cr.paint()
+    return Gdk.pixbuf_get_from_surface(surf, 0, 0, w, h), pad
+
+
+# ---------------------------------------------------------------- 合成器
+def ensure_compositor(screen, auto_start=False):
+    if screen.is_composited():
+        return True
+    if not auto_start:
+        return False
+    try:
+        subprocess.Popen(["picom", "--backend", "xrender", "--config", "/dev/null"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except Exception:
+        return False
+    for _ in range(30):
+        GLib.usleep(100000)
+        if screen.is_composited():
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- 运行状态
+def desktop_apps():
+    return sorted((a for a in Gio.AppInfo.get_all()
+                   if isinstance(a, GioUnix.DesktopAppInfo) and a.should_show() and shutil.which(a.get_executable() or "")),
+                  key=lambda a: (a.get_display_name().casefold(), a.get_id()))
+
+
+def desktop_item(app):
+    icon = app.get_string("Icon")
+    item = _mk(app.get_display_name(), app.get_executable() or "",
+               candidates=[icon] if icon else [],
+               match=app.get_startup_wm_class())
+    item["desktop_id"] = app.get_id()
+    return item
+
+
+def command_words(item):
+    try:
+        return shlex.split(item.get("command") or "")
+    except ValueError:
+        return []
+
+
+def normalize(value):
+    return (value or "").removesuffix(".desktop").casefold()
+
+
+def item_key(item):
+    if item.get("desktop_id"):
+        return ("desktop", item["desktop_id"])
+    return ("command", tuple(command_words(item)), item.get("match"), item.get("name"))
+
+
+def item_aliases(item):
+    words = command_words(item)
+    base = os.path.basename(words[0]) if words else ""
+    match = item.get("match")
+    aliases = [match, item.get("desktop_id")]
+    if not match or normalize(match) == normalize(base):
+        aliases.append(base)
+    return {normalize(a) for a in aliases if a}
+
+
+def build_app_index():
+    index = {}
+    for app in desktop_apps():
+        item = desktop_item(app)
+        for alias in item_aliases(item) | {normalize(app.get_executable())}:
+            if alias:
+                index.setdefault(alias, item)
+    return index
+
+
+def xprop(*args):
+    return subprocess.run(["xprop", *args], capture_output=True, text=True,
+                          errors="replace", timeout=0.5).stdout
+
+
+def window_icon(wid):
+    try:
+        raw = xprop("-id", wid, "-len", "4194304", "-f", "_NET_WM_ICON",
+                    "32c", " $0+", "_NET_WM_ICON")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    head, sep, values = raw.partition(") ")
+    if not sep or head != "_NET_WM_ICON(CARDINAL)":
+        return None
+    tokens = values.strip().split(", ")
+    best, distance = None, float("inf")
+    i = 0
+    try:
+        while i + 2 <= len(tokens):
+            w, h = int(tokens[i]), int(tokens[i + 1])
+            i += 2
+            end = i + w * h
+            if not (0 < w <= 1024 and 0 < h <= 1024) or end > len(tokens):
+                break
+            score = abs(math.log2(max(w, h) / 96))
+            if score < distance:
+                best, distance = (w, h, i, end), score
+            i = end
+        if best is None:
+            return None
+        w, h, start, end = best
+        pixels = bytearray(w * h * 4)
+        for i, index in enumerate(range(start, end)):
+            argb = int(tokens[index])
+            pixels[i * 4:i * 4 + 4] = bytes(((argb >> 16) & 255, (argb >> 8) & 255,
+                                             argb & 255, (argb >> 24) & 255))
+        return w, h, bytes(pixels)
+    except ValueError:
+        return None
+
+
+def window_snapshot(previous, known=None):
+    """窗口属性查询放在后台，X11 拖动暂时锁住服务器时不会卡住 Dock。"""
+    root = xprop("-root", "_NET_CLIENT_LIST", "_NET_ACTIVE_WINDOW", "_NET_CURRENT_DESKTOP")
+    ids = re.findall(r"0x[0-9a-fA-F]+", next((l for l in root.splitlines()
+                     if l.startswith("_NET_CLIENT_LIST")), ""))
+    active = re.search(r"_NET_ACTIVE_WINDOW[^\n]*?(0x[0-9a-fA-F]+)", root)
+    desk = re.search(r"_NET_CURRENT_DESKTOP[^\n]*?= (\d+)", root)
+    now = time.monotonic()
+    windows = {}
+    for wid in ids:
+        old = previous.get(wid)
+        if old and now - old["time"] < 4:
+            windows[wid] = old
+            continue
+        raw = xprop("-id", wid, "WM_CLASS", "_GTK_APPLICATION_ID", "_NET_WM_WINDOW_TYPE",
+                    "WM_TRANSIENT_FOR", "_NET_WM_STATE", "_NET_WM_NAME", "WM_NAME",
+                    "_NET_WM_DESKTOP", "_NET_WM_PID", "WM_STATE")
+        props = {}
+        for line in raw.splitlines():
+            key, sep, value = line.partition(" = ")
+            if sep:
+                props[key.split("(")[0]] = value
+        state = props.get("_NET_WM_STATE", "")
+        types = props.get("_NET_WM_WINDOW_TYPE", "")
+        transient = any(line.startswith("WM_TRANSIENT_FOR") and "0x" in line
+                        and not line.rstrip().endswith("0x0") for line in raw.splitlines())
+        if ("SKIP_TASKBAR" in state or transient
+                or (types and "_TYPE_NORMAL" not in types and "_TYPE_DIALOG" not in types)):
+            continue
+        classes = re.findall(r'"([^"]+)"', props.get("WM_CLASS", ""))
+        app_id = props.get("_GTK_APPLICATION_ID", "").strip('"')
+        pid = props.get("_NET_WM_PID", "")
+        comm = ""
+        if pid.isdecimal():
+            try:
+                with open(f"/proc/{pid}/comm") as f:
+                    comm = f.read().strip()
+            except OSError:
+                pass
+        names = list(dict.fromkeys(a for a in (app_id, *reversed(classes), comm) if a))
+        if not names:
+            continue
+        window_desk = props.get("_NET_WM_DESKTOP", "")
+        title = props.get("_NET_WM_NAME", props.get("WM_NAME", names[0]))
+        native = old.get("icon") if old else None
+        if native is None and known is not None and not any(normalize(n) in known for n in names):
+            native = window_icon(wid)
+        windows[wid] = {"time": now, "names": names,
+                        "title": title.strip('"')[:110], "desk": window_desk,
+                        "id": wid, "icon": native, "iconic": "window state: Iconic" in raw}
+    return windows, active[1] if active else None, desk[1] if desk else "0"
+
+
+# ---------------------------------------------------------------- Dock
+class Dock:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.win = None
+        self.area = None
+        self.timer = None
+        self.composited = False
+        self.icons = []
+        self._windows = {}
+        self._app_windows = {}
+        self._active = None
+        self._desk = "0"
+        self._recent = {}
+        self._pending_launch = {}
+        self._executor = ThreadPoolExecutor(max_workers=1)
+        self._scan = None
+        self._temp = []
+        self._press = None
+        self._drop = None
+        self._dragging = False
+        self._shape = None
+        self._last_raise = 0
+        self._hover = -1
+        self._cursor_x = None      # 真实光标
+        self._anim_x = None        # 动画中的光标(布局用它)
+        self._anim_id = None
+        self._gain = 0.0           # 放大强度 0→1,进入/离开时淡入淡出
+        self._gain_target = 0.0
+        self._menu_open = False    # 右键菜单开着时:不抢置顶、不自动缩下去
+        self._slide = 1.0          # 显示程度 1=完全升起,0=完全缩到屏幕外
+        self._slide_target = 1.0
+        self._outside_since = None # 光标离开 Dock 的时刻(用于延迟隐藏)
+        self._poll_id = None
+        self._win_pos = (0, 0)
+        self._shadow = None
+        self._shadow_w = -1
+        self._layout = []
+        self._bar = (0, 0, 0, 0)
+        self._app_index = {}        # comm -> 条目(临时运行图标用)
+        self._icon_cache = {}       # 烘好的 pixbuf,跨"临时集合变化"复用
+
+    # ---- 构建
+    def build(self):
+        c = self.cfg
+        self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        self._shape = None
+        self._layout = []
+        self._bar = (0, 0, 0, 0)
+        self.win.set_decorated(False)
+        self.win.set_resizable(False)
+        self.win.set_skip_taskbar_hint(True)
+        self.win.set_skip_pager_hint(True)
+        self.win.set_accept_focus(False)
+        try:
+            self.win.set_type_hint(Gdk.WindowTypeHint.DOCK)
+        except Exception:
+            pass
+        self.win.connect("realize", self._on_realize)
+
+        screen = self.win.get_screen()
+        self.composited = False
+        if c.get("use_compositor", True):
+            self.composited = ensure_compositor(screen, c.get("auto_start_compositor", False))
+        if self.composited:
+            vis = screen.get_rgba_visual()
+            if vis is not None:
+                self.win.set_visual(vis); self.win.set_app_paintable(True)
+            else:
+                self.composited = False
+
+        self._app_index = build_app_index()
+        self._group_windows()
+        self._load_icons()
+
+        self.area = Gtk.DrawingArea()
+        self.area.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.BUTTON_PRESS_MASK
+                             | Gdk.EventMask.BUTTON_RELEASE_MASK
+                             | Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.area.connect("draw", self._on_draw)
+        self.area.connect("motion-notify-event", self._on_motion)
+        self.area.connect("enter-notify-event", self._on_motion)
+        self.area.connect("leave-notify-event", self._on_leave)
+        self.area.connect("button-press-event", self._on_press)
+        self.area.connect("button-release-event", self._on_release)
+        self.win.connect("configure-event", self._on_configure)
+        self.win.add(self.area)
+
+        self._cursor_name = None
+        try:                       # 光标主题:GTK 运行时就能切,不用重启应用
+            Gtk.Settings.get_default().set_property(
+                "gtk-cursor-theme-name", c.get("cursor_theme", "Adwaita"))
+        except Exception:
+            pass
+        self._set_cursor(c.get("cursor", "default"))
+
+        w, h = self._window_size()
+        self.area.set_size_request(w, h)
+        self.win.set_default_size(w, h)
+        self._sample_glass(w,h)
+        self.win.show_all()
+        GLib.idle_add(self._position)
+        self.timer = GLib.timeout_add(200, self._tick)
+        self._tick()
+        self._monitor_signals = [(screen, screen.connect("monitors-changed", self._monitor_changed)),
+                                 (screen, screen.connect("size-changed", self._monitor_changed))]
+        if c.get("autohide"):
+            # 隐藏时窗口在屏幕外,收不到任何事件 —— 只能轮询全局指针
+            self._poll_id = GLib.timeout_add(max(30, int(c.get("autohide_poll_ms", 60))), self._poll)
+
+    def _bake_cached(self, item, max_h, trim):
+        """烘"图标 + 自身投影"。常驻图标跨重建复用,别每次临时集合变都重烘一遍。"""
+        c = self.cfg
+        key = (icon_specs(item), item.get("_window_icon"), max_h, trim, c["icon_shadow_blur"],
+               c["icon_shadow_alpha"], c["icon_shadow_offset"])
+        hit = self._icon_cache.get(key)
+        if hit is None:
+            if len(self._icon_cache) >= 128:
+                self._icon_cache.clear()
+            hit = bake_icon(load_icon(item, max_h, trim),
+                            c["icon_shadow_blur"], c["icon_shadow_alpha"],
+                            c["icon_shadow_offset"])
+            self._icon_cache[key] = hit
+        return hit
+
+    def _group_windows(self):
+        pinned = {}
+        for item in self.cfg["items"]:
+            for alias in item_aliases(item):
+                pinned.setdefault(alias, item)
+        groups, temporary = {}, {}
+        for window in self._windows.values():
+            aliases = [normalize(n) for n in window["names"]]
+            item = next((pinned[a] for a in aliases if a in pinned), None)
+            if item is None:
+                item = next((self._app_index[a] for a in aliases if a in self._app_index), None)
+                if item is None:
+                    name = window["names"][0]
+                    item = _mk(name, "", candidates=[name], match=name)
+                    item["_window_icon"] = window["icon"]
+                temporary.setdefault(item_key(item), item)
+            groups.setdefault(item_key(item), []).append(window)
+        self._app_windows = groups
+        if not self.cfg.get("show_running", True):
+            temporary.clear()
+        # 保留已有顺序，窗口变化时避免整排临时图标突然换位置。
+        keys = dict.fromkeys([*(item_key(i) for i in self._temp), *temporary])
+        self._temp = [temporary[k] for k in keys if k in temporary]
+
+    def _load_icons(self):
+        """pb 按**最大放大尺寸**烘(绘制时缩下来,画质更好);base_w 用静止尺寸算,决定排布。
+
+        常驻条目在前,临时运行条目在后(第一条标 gap_before,布局里多让一道空隙)。
+        """
+        c = self.cfg
+        scale_max = c["mag_max_scale"] if c.get("magnify") else 1.0
+        max_h = int(round(c["icon_height"] * scale_max))
+        trim = c.get("trim_icons", True)
+        self._max_h = max_h
+
+        entries = [(it, True) for it in c["items"]]
+        entries += [(it, False) for it in self._temp]
+
+        self.icons = []
+        seen_temp = False
+        for it, pinned in entries:
+            big, pad = self._bake_cached(it, max_h, trim)
+            ratio = c["icon_height"] / max_h
+            self.icons.append({"pb": big, "pad": pad,
+                               "base_w": (big.get_width() - 2 * pad) * ratio,
+                               "base_h": (big.get_height() - 2 * pad) * ratio,
+                               "key": item_key(it),
+                               "name": it.get("name", ""), "item": it,
+                               "pinned": pinned,
+                               "gap_before": (not pinned) and not seen_temp})
+            if not pinned:
+                seen_temp = True
+
+    # ---- 几何
+    # 「沿条方向」(along)和「垂直条方向」(across):底停靠时 along=x,左右停靠时 along=y。
+    # 布局全部用这两个量算,不再直接写 base_w —— 换边就不用重写一套。
+    @property
+    def side(self):
+        return self.cfg.get("position", "bottom")
+
+    @property
+    def horiz(self):
+        return self.side == "bottom"
+
+    def _along(self, ic):
+        return self._fit * (ic["base_w"] if self.horiz else ic["base_h"])
+
+    def _across(self, ic):
+        return self._fit * (ic["base_h"] if self.horiz else ic["base_w"])
+
+    def _cross_size(self):
+        """垂直条方向的静止厚度:底停靠=图标高;左右停靠=最宽的那个图标。"""
+        if self.horiz:
+            return self.cfg["icon_height"] * self._fit
+        return max([self._across(i) for i in self.icons] or [self.cfg["icon_height"] * self._fit])
+
+    def _monitor(self):
+        display = self.win.get_display()
+        return display.get_primary_monitor() or display.get_monitor(0)
+
+    def _margin(self):
+        return int(self.cfg["shadow_margin"]) if self.composited else 0
+
+    def _gap_before(self, i):
+        """第 i 个图标前的间距 —— 临时(非常驻)那组的前面多留一道空隙。"""
+        if i <= 0:
+            return 0.0
+        key = "temp_gap" if self.icons[i].get("gap_before") else "cell_gap"
+        return self._fit * self.cfg[key]
+
+    def _row_gaps(self):
+        return sum(self._gap_before(i) for i in range(1, len(self.icons)))
+
+    def _rest_width(self):
+        return (sum(self._along(i) for i in self.icons) + self._row_gaps()) if self.icons else 0
+
+    def _max_row_width(self):
+        """光标停在各图标上时,整行最长会到多少(用来定窗口尺寸/最大条长)。"""
+        c = self.cfg
+        n = len(self.icons)
+        if not n:
+            return 0
+        avg = sum(self._along(i) for i in self.icons) / n
+        radius = max(1.0, c["mag_radius"] * avg) if c.get("magnify") else 0
+        xs, cur = [], 0.0
+        for i, ic in enumerate(self.icons):
+            cur += self._gap_before(i)
+            xs.append(cur + self._along(ic) / 2.0)
+            cur += self._along(ic)
+        best = self._rest_width()
+        for anchor in xs:
+            total = 0.0
+            for i, ic in enumerate(self.icons):
+                s = 1.0
+                if radius > 0:
+                    d = abs(anchor - xs[i])
+                    if d < radius:
+                        s = 1.0 + (c["mag_max_scale"] - 1.0) * 0.5 * (1.0 + math.cos(math.pi * d / radius))
+                total += self._along(ic) * s
+            total += self._row_gaps()
+            best = max(best, total)
+        return best
+
+    def _window_size(self):
+        c = self.cfg
+        m = self._margin()
+        g = self._monitor().get_geometry()
+        limit = g.width if self.horiz else g.height
+        scale_max = c["mag_max_scale"] if c.get("magnify") else 1.0
+        padding = 2 * c["bar_padding"]
+        self._fit = 1.0
+        available = max(24, limit - padding - 2 * m)
+        row = self._rest_width()
+        if row > available:
+            self._fit = available / row
+        # 预留放大空间；拥挤时在绘制阶段按可用空间限制放大。
+        along = min(limit, max(48, math.ceil(self._max_row_width() + padding) + 2 * m))
+        if c.get("full_width"):
+            along = limit
+        across = math.ceil(self._cross_size() * scale_max + padding + c["dot_area"]) + 2 * m
+        if c.get("tooltips"):
+            if self.horiz:
+                across += 30
+            else:
+                labels = [ic["item"].get("tooltip") or ic["name"] for ic in self.icons]
+                longest = max((self.win.create_pango_layout(label).get_pixel_size()[0]
+                               for label in labels), default=0)
+                across += min(216, longest + 28)
+        across = min(across, g.height if self.horiz else g.width)
+        return (along, across) if self.horiz else (across, along)
+
+    def _layout_for(self, cursor):
+        """给定(动画中的)**沿条方向**光标位置,算出条和每个图标的摆放。
+
+        返回的 layout 每项是 (沿条中心, 外侧锚线, 沿条尺寸, 垂直条尺寸, k, 图标记录)。
+        锚线的含义跟着停靠边变:底部=图标下边缘,左侧=图标左边缘,右侧=图标右边缘。
+        """
+        c = self.cfg
+        W, H = self.win.get_size()
+        m = int(c["shadow_margin"]) if self.composited else 0
+        n = len(self.icons)
+        limit = (W if self.horiz else H) - 2 * m
+        scale_max = c["mag_max_scale"] if c.get("magnify") else 1.0
+        avg = sum(self._along(i) for i in self.icons) / max(1, n)
+        radius = max(1.0, c["mag_radius"] * avg) if c.get("magnify") else 0.0
+
+        rest = self._rest_geometry()            # 静止几何(窗口坐标)—— 缩放按它算
+
+        scales = [1.0] * n
+        if radius > 0 and cursor is not None and self._gain > 0.0:
+            for i in range(n):
+                d = abs(cursor - rest[i][2])
+                if d < radius:
+                    f = 0.5 * (1.0 + math.cos(math.pi * d / radius))   # 1 → 0
+                    scales[i] = 1.0 + (scale_max - 1.0) * f * self._gain
+
+        rest_width = self._rest_width()
+        growth = sum(self._along(ic) * (scale - 1) for ic, scale in zip(self.icons, scales))
+        padding = 2 * c["bar_padding"]
+        if growth > 0:
+            fraction = max(0, min(1, (limit - padding - rest_width) / growth))
+            scales = [1 + (scale - 1) * fraction for scale in scales]
+        sizes = [self._along(ic) * scale for ic, scale in zip(self.icons, scales)]
+        row_len = sum(sizes) + self._row_gaps()
+        bar_across = self._cross_size() + padding + c["dot_area"]
+        content = row_len if c.get("bar_stretch", True) else rest_width
+        bar_along = limit if c.get("full_width") else min(limit, max(28, content + padding))
+
+        # 白条:沿条方向居中于窗口,垂直条方向贴住停靠的那条边
+        if self.horiz:
+            bar_w, bar_h = bar_along, bar_across
+            bar_x = (W - bar_w) / 2.0
+            bar_y = H - m - bar_h
+        else:
+            bar_w, bar_h = bar_across, bar_along
+            bar_y = (H - bar_h) / 2.0
+            bar_x = m if self.side == "left" else W - m - bar_w
+
+        # 整行居中于白条(不锚定光标 → 永远对称,不会戳出条外)
+        along_start = (bar_x if self.horiz else bar_y) + \
+                      ((bar_w if self.horiz else bar_h) - row_len) / 2.0
+        centers, cur = [], along_start
+        for i in range(n):
+            cur += self._gap_before(i)
+            centers.append(cur + sizes[i] / 2.0)
+            cur += sizes[i]
+
+        # 跨条方向的摆法,两种停靠不一样:
+        #  · 底停靠:所有图标一样高(base_h = icon_height),贴同一条下边缘就天然对齐,
+        #    放大时朝条内(向上)长 —— 这是既有的观感,别动。
+        #  · 左右停靠:图标**宽度**各不相同(base_w),贴同一条边会左边对齐、右边参差,
+        #    看着歪。所以改成在条内**居中**——窄的宽的中心线都落在同一条上。
+        if self.horiz:
+            anchor = bar_y + bar_h - c["bar_padding"] - c["dot_area"]
+            band_mid = None
+        else:
+            # 圆点区让给朝屏幕外那一侧,图标在剩下的带宽里居中
+            band_lo = bar_x + c["bar_padding"] + (c["dot_area"] if self.side == "left" else 0)
+            band_mid = band_lo + self._cross_size() / 2.0
+            anchor = None
+
+        layout = []
+        for i in range(n):
+            k = scales[i] * self._fit * c["icon_height"] / self._max_h
+            xsz = self._across(self.icons[i]) * scales[i]
+            if self.horiz:
+                a = anchor                    # 图标下边缘
+            elif self.side == "left":
+                a = band_mid - self._across(self.icons[i]) / 2.0      # 图标左边缘 → 居中
+            else:
+                a = band_mid + self._across(self.icons[i]) / 2.0      # 图标右边缘 → 居中
+            layout.append((centers[i], a, sizes[i], xsz, k, self.icons[i]))
+        return (bar_x, bar_y, bar_w, bar_h), layout
+
+    # ---- 绘制
+    def _sample_glass(self, width, height):
+        """Only sample the narrow strip while hidden. No readback in animation frames."""
+        self._glass = None
+        if self.cfg.get("glass_sampling") is not True or not self.composited or not self.cfg.get("autohide"):
+            return
+        try:
+            from PIL import Image, ImageFilter, ImageEnhance
+            geo = self._monitor().get_geometry()
+            c = self.cfg
+            thick = math.ceil(self._cross_size()+2*c["bar_padding"]+c["dot_area"])
+            if self.horiz:
+                w,h=width,thick
+                x,y=geo.x+(geo.width-w)//2, geo.y+geo.height-c["margin_bottom"]-h
+            else:
+                w,h=thick,height
+                x=geo.x+c["margin_side"] if self.side=="left" else geo.x+geo.width-c["margin_side"]-w
+                y=geo.y+(geo.height-h)//2
+            pb=Gdk.pixbuf_get_from_window(self.win.get_screen().get_root_window(),int(x),int(y),w,h)
+            if pb is None or (pb.get_width(),pb.get_height())!=(w,h):
+                return
+            mode="RGBA" if pb.get_has_alpha() else "RGB"
+            im=Image.frombytes(mode,(w,h),pb.get_pixels(),"raw",mode,pb.get_rowstride()).convert("RGB")
+            im=ImageEnhance.Color(im.filter(ImageFilter.GaussianBlur(9))).enhance(1.28)
+            self._glass=GdkPixbuf.Pixbuf.new_from_bytes(GLib.Bytes.new(im.tobytes()),GdkPixbuf.Colorspace.RGB,False,8,w,h,3*w)
+        except (ImportError,ValueError,GLib.Error,OSError):
+            self._glass=None
+
+    def _paint_glass(self,cr,bar,layout):
+        x,y,w,h=bar
+        c=self.cfg
+        p=c["colors"]
+        n,r,steps=c["exponent"],c["corner_ratio"],int(c["curve_steps"])
+        def outline(i):
+            squircle_path(cr,x+i,y+i,w-2*i,h-2*i,n,r,steps)
+        cr.save()
+        outline(.5)
+        cr.clip()
+        pb=getattr(self,"_glass",None)
+        if pb is not None and self.composited and c.get("autohide") and c.get("glass_sampling") is True:
+            # A softly focused core and a compressed inset sample around the rim.
+            for inset,bend,alpha in [(0,7,.80),(2.2,3,.70),(4.4,0,.76)]:
+                if min(w,h)<18: break
+                cr.save()
+                outline(inset);cr.clip()
+                cr.translate(x+w/2,y+h/2)
+                cr.scale(w/(w-2*bend),h/(h-2*bend))
+                Gdk.cairo_set_source_pixbuf(cr,pb,-pb.get_width()/2,-pb.get_height()/2)
+                cr.get_source().set_extend(cairo.EXTEND_PAD)
+                cr.paint_with_alpha(alpha)
+                cr.restore()
+        tint=p["bar_alpha"] if self.composited else 1
+        if pb is None and self.composited: tint=max(tint,.36)
+        cr.set_source_rgba(*rgba(p["bar"],tint));cr.paint()
+        # Cross-section lighting, independent of the bar's length.
+        glow=cairo.LinearGradient(x,y,x if self.horiz else x+w,y+h if self.horiz else y)
+        for t,a in ((0,.26),(.045,.11),(.16,.035),(.5,.01),(.87,.025),(.96,.09),(1,.21)):
+            glow.add_color_stop_rgba(t,*rgba(p["bar_hi"],a))
+        cr.set_source(glow);cr.paint()
+        cr.restore()
+        outline(.45)
+        cr.set_line_width(.9)
+        cr.set_source_rgba(*rgba(p["bar_edge"],p["bar_edge_alpha"]));cr.stroke()
+        rim=cairo.LinearGradient(x,y,x+w,y+h)
+        for t,a in ((0,1),(.12,.58),(.38,.26),(.64,.42),(.91,.83),(1,.51)):
+            rim.add_color_stop_rgba(t,*rgba(p["bar_hi"],a*p["bar_hi_alpha"]))
+        outline(1.1)
+        cr.set_line_width(1.15);cr.set_source(rim);cr.stroke()
+        for center,_,size,_,_,icon in layout:
+            if icon.get("gap_before"):
+                pos=round(center-size/2-self._fit*c["temp_gap"]/2)+.5
+                if self.horiz:
+                    cr.move_to(pos,y+h*.18);cr.line_to(pos,y+h*.82)
+                else:
+                    cr.move_to(x+w*.18,pos);cr.line_to(x+w*.82,pos)
+                cr.set_source_rgba(.04,.08,.16,.26);cr.set_line_width(1);cr.stroke()
+
+    def _on_draw(self, widget, cr):
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0); cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        cr.set_antialias(cairo.ANTIALIAS_BEST)
+
+        c = self.cfg
+        bar, layout = self._layout_for(self._anim_x)
+        self._bar, self._layout = bar, layout
+        self._update_shape(bar, layout)
+        bx, by, bw, bh = bar
+        if bw <= 1:
+            return False
+        n_exp, rr, steps = c["exponent"], c["corner_ratio"], int(c["curve_steps"])
+
+        # 投影(沿条方向长度变化超过 3px 才重算 —— 侧停靠时条宽恒定,按宽度判会永远不重算)
+        along_extent = bw if self.horiz else bh
+        # 投影往条内偏:底停靠往下,左停靠往右,右停靠往左
+        if self.horiz:
+            sh_dx, sh_dy = 0.0, c["shadow_offset"]
+        else:
+            sh_dx = c["shadow_offset"] if self.side == "left" else -c["shadow_offset"]
+            sh_dy = 0.0
+        if self.composited and (self._shadow is None or abs(along_extent - self._shadow_w) >= 3):
+            self._shadow = make_dock_shadow(bw, bh, n_exp, rr, steps, sh_dy,
+                                            c["shadow_blur"], dx=sh_dx)
+            self._shadow_w = along_extent
+        if self.composited:
+            sh_surf, sh_scale, sh_pad = self._shadow
+            cr.save(); cr.scale(sh_scale, sh_scale)
+            cr.set_source_rgba(.02, .04, .09, c["shadow_alpha"])
+            cr.mask_surface(sh_surf, bx / sh_scale - sh_pad, by / sh_scale - sh_pad)
+            cr.restore()
+
+        self._paint_glass(cr, bar, layout)
+
+        # 图标:垂直条方向贴住外侧锚线、沿条方向居中;投影已烘进 pixbuf,每帧一次绘制
+        for (cx, anchor, w, h, k, ic) in layout:
+            pb = ic["pb"]
+            pad = ic["pad"] * k
+            cr.save()
+            cr.scale(k, k)
+            if self.horiz:
+                cr.translate(cx / k, (anchor + pad) / k)
+                Gdk.cairo_set_source_pixbuf(cr, pb, -pb.get_width() / 2.0, -pb.get_height())
+            elif self.side == "left":
+                cr.translate((anchor - pad) / k, cx / k)
+                Gdk.cairo_set_source_pixbuf(cr, pb, 0.0, -pb.get_height() / 2.0)
+            else:
+                cr.translate((anchor + pad) / k, cx / k)
+                Gdk.cairo_set_source_pixbuf(cr, pb, -pb.get_width(), -pb.get_height() / 2.0)
+            cr.paint()
+            cr.restore()
+
+        # 运行中圆点(画在图标外侧、条内)
+        if c.get("dot_enabled", True):
+            for (cx, anchor, w, h, k, ic) in layout:
+                if ic["key"] not in self._app_windows:
+                    continue
+                if self.horiz:
+                    dx_, dy_ = cx + c["dot_offset_x"], anchor + c["dot_offset_y"]
+                else:
+                    # 左右停靠:圆点固定落在留出来的圆点区里,不跟着图标宽度飘
+                    # (图标宽度不一,跟着飘会参差不齐)。dot_offset_x 是沿条方向的微调。
+                    off = c["bar_padding"] + c["dot_area"] - c["dot_offset_y"]
+                    dx_ = bx + off if self.side == "left" else bx + bw - off
+                    dy_ = cx + c["dot_offset_x"]
+                cr.arc(dx_, dy_, c["dot_radius"]+.55, 0, 2 * math.pi)
+                cr.set_source_rgba(1,1,1,.4);cr.fill()
+                cr.set_source_rgb(*hex_rgb(c["colors"]["dot"]))
+                cr.arc(dx_, dy_, c["dot_radius"], 0, 2 * math.pi)
+                cr.fill()
+
+        if self._drop is not None and self._drop != self._press[0] and self._drop < len(layout):
+            cx, anchor, along, across, _, _ = layout[self._drop]
+            x, y, w, h = self._icon_rect((cx, anchor, along, across))
+            offset = -3 if self._drop < self._press[0] else 3
+            cr.set_source_rgba(*rgba(c["colors"]["dot"], 0.8))
+            cr.set_line_width(2)
+            if self.horiz:
+                edge = x + (w if offset > 0 else 0) + offset
+                cr.move_to(edge, y + 2); cr.line_to(edge, y + h - 2)
+            else:
+                edge = y + (h if offset > 0 else 0) + offset
+                cr.move_to(x + 2, edge); cr.line_to(x + w - 2, edge)
+            cr.stroke()
+        if (c.get("tooltips") and self._gain > 0.5 and not self._menu_open
+                and self._press is None and 0 <= self._hover < len(layout)):
+            self._draw_tip(cr, self._hover, layout)
+        if os.environ.get("MACDOCK_DEBUG"):
+            self._dbg_n = getattr(self, "_dbg_n", 0) + 1
+            if self._dbg_n % 8 == 1:
+                print(f"[dbg] cur={self._cursor_x} anim={self._anim_x} gain={self._gain:.2f} "
+                      f"bar_w={bw:.0f} heights={[round(l[3]) for l in layout]}",
+                      file=sys.stderr, flush=True)
+        return False
+
+    def _draw_tip(self, cr, i, layout):
+        c = self.cfg
+        cx, anchor, w, h, k, ic = layout[i]
+        text = ic["item"].get("tooltip") or ic["name"]
+        pl = PangoCairo.create_layout(cr)
+        pl.set_text(text, -1)
+        pl.set_font_description(Pango.FontDescription("Sans Medium 10"))
+        W, H = self.win.get_size()
+        px, py = 9, 5
+        pl.set_ellipsize(Pango.EllipsizeMode.END)
+        pl.set_width(max(12, min(196, W - 2 * px - 4)) * Pango.SCALE)
+        tw, th = pl.get_pixel_size()
+        bw, bh = tw + 2 * px, th + 2 * py
+        if self.horiz:
+            # 摆在图标上方,水平方向夹回窗口内
+            bx = min(max(2.0, cx - bw / 2.0), W - bw - 2.0)
+            by = max(2, anchor - h - bh - 8)
+        else:
+            # 摆在图标朝条内的那一侧,垂直方向夹回窗口内
+            by = min(max(2.0, cx - bh / 2.0), H - bh - 2.0)
+            # 跨条方向图标占的是 h(不是沿条的 w!)—— 气泡再朝条内让 8px
+            bx = (anchor + h + 8) if self.side == "left" else (anchor - h - bw - 8)
+            bx = min(max(2.0, bx), W - bw - 2.0)
+        for offset,alpha in ((3,.045),(2,.07),(1,.12)):
+            squircle_path(cr,bx-offset,by+1-offset,bw+offset*2,bh+offset*2,2.6,.33,20)
+            cr.set_source_rgba(0,0,.06,alpha);cr.fill()
+        squircle_path(cr, bx, by, bw, bh, 2.6, 0.33, 28)
+        cr.set_source_rgba(*rgba(c["colors"]["tip_bg"], c["colors"]["tip_bg_alpha"]))
+        cr.fill_preserve()
+        cr.set_line_width(1)
+        cr.set_source_rgba(1,1,1,.58);cr.stroke()
+        cr.set_source_rgb(*hex_rgb(c["colors"]["tip_fg"]))
+        cr.move_to(bx + px, by + py)
+        PangoCairo.show_layout(cr, pl)
+
+    # ---- 交互
+    def _rest_geometry(self):
+        """静止布局:每个图标沿条方向的 (起, 止, 中心) —— 命中测试用。"""
+        c = self.cfg
+        W, H = self.win.get_size()
+        L = W if self.horiz else H
+        row = self._rest_width() + 2 * c["bar_padding"]
+        cur = (L - row) / 2.0 + c["bar_padding"]
+        out = []
+        for i, ic in enumerate(self.icons):
+            cur += self._gap_before(i)
+            w = self._along(ic)
+            out.append((cur, cur + w, cur + w / 2.0))
+            cur += w
+        return out
+
+    def _icon_rect(self, placement):
+        cx, anchor, along, across = placement[:4]
+        if self.horiz:
+            return cx - along / 2, anchor - across, along, across
+        x = anchor if self.side == "left" else anchor - across
+        return x, cx - along / 2, across, along
+
+    @staticmethod
+    def _contains(rect, x, y):
+        rx, ry, rw, rh = rect
+        return rx <= x < rx + rw and ry <= y < ry + rh
+
+    def _icon_at(self, x, y):
+        return next((i for i, icon in enumerate(self._layout)
+                     if self._contains(self._icon_rect(icon), x, y)), -1)
+
+    def _update_shape(self, bar, layout):
+        gw = self.win.get_window()
+        if gw is None:
+            return
+        rects = (bar, *(self._icon_rect(item) for item in layout))
+        bounds = tuple((math.floor(x), math.floor(y), math.ceil(x + w) - math.floor(x),
+                        math.ceil(y + h) - math.floor(y)) for x, y, w, h in rects if w > 0 and h > 0)
+        if bounds == self._shape:
+            return
+        region = cairo.Region()
+        for rect in bounds:
+            region.union(cairo.RectangleInt(*rect))
+        gw.input_shape_combine_region(region, 0, 0)
+        if not self.composited:
+            # Mask the rounded ends even on a display without a compositor.
+            mask=cairo.ImageSurface(cairo.FORMAT_A1,*self.win.get_size())
+            pen=cairo.Context(mask)
+            squircle_path(pen,*bar,self.cfg["exponent"],self.cfg["corner_ratio"],40)
+            pen.fill()
+            for item in layout:
+                pen.rectangle(*self._icon_rect(item)); pen.fill()
+            gw.shape_combine_region(Gdk.cairo_region_create_from_surface(mask),0,0)
+        self._shape = bounds
+
+    def _set_cursor(self, name):
+        """Gtk.Widget 上没有 set_cursor,只能设在 GdkWindow 上(且要等 realize 之后)。"""
+        if not name or name == self._cursor_name:
+            return
+        self._cursor_name = name
+        gw = self.win.get_window() if self.win is not None else None
+        if gw is None:
+            return
+        try:
+            cur = Gdk.Cursor.new_from_name(Gdk.Display.get_default(), name)
+        except Exception:
+            try:
+                cur = Gdk.Cursor.new_for_display(Gdk.Display.get_default(),
+                                                 Gdk.CursorType.LEFT_PTR)
+            except Exception:
+                return
+        gw.set_cursor(cur)
+
+    def _on_motion(self, widget, event):
+        along = event.x if self.horiz else event.y
+        idx = self._icon_at(event.x, event.y)
+        if self._press is not None:
+            origin, _, x, y = self._press
+            dragging = self._dragging or math.hypot(x - event.x_root, y - event.y_root) >= 8
+            if dragging:
+                self._dragging = True
+                eligible = [(abs(pos[0] - along), i) for i, pos in enumerate(self._layout)
+                            if pos[-1]["pinned"]]
+                within = self._contains(self._bar, event.x, event.y) or idx >= 0
+                self._drop = min(eligible)[1] if within and eligible and self.icons[origin]["pinned"] else None
+            self.area.queue_draw()
+            return False
+        self._cursor_x = along
+        if self._anim_x is None:
+            self._anim_x = along
+        self._gain_target = 1.0 if self._contains(self._bar, event.x, event.y) or idx >= 0 else 0.0
+        if idx != self._hover:
+            self._hover = idx
+            c = self.cfg
+            self._set_cursor((c.get("cursor_icon") or c["cursor"]) if idx >= 0 else c["cursor"])
+        self._start_anim()
+        return False
+
+    def _on_leave(self, *a):
+        """离开时保留 _cursor_x(衰减形状还在),只把"放大强度"淡出 → 平滑缩回而非跳回。"""
+        self._hover = -1
+        self._set_cursor(self.cfg.get("cursor", "default"))
+        self._gain_target = 0.0
+        self._start_anim()
+        return False
+
+    def _start_anim(self):
+        if self._anim_id is None:
+            self._anim_id = GLib.timeout_add(16, self._anim_step)
+
+    def _anim_step(self):
+        """每帧向目标收敛 —— 跟随(anim_follow)与缩回(anim_leave)分开调速。"""
+        c = self.cfg
+        follow = max(0.02, min(1.0, c.get("anim_follow", 0.18)))
+        leave = max(0.02, min(1.0, c.get("anim_leave", 0.10)))
+        moving = False
+
+        if self._press is None and self._cursor_x is not None and self._anim_x is not None:
+            d = self._cursor_x - self._anim_x
+            if abs(d) < 0.4:
+                self._anim_x = self._cursor_x
+            else:
+                self._anim_x += d * follow
+                moving = True
+
+        dg = self._gain_target - self._gain
+        if self._press is not None:
+            pass
+        elif abs(dg) < 0.004:
+            self._gain = self._gain_target
+        else:
+            self._gain += dg * (follow if dg > 0 else leave)
+            moving = True
+
+        ds = self._slide_target - self._slide
+        if abs(ds) < 0.004:
+            if self._slide != self._slide_target:
+                self._slide = self._slide_target
+                self._apply_pos()
+        else:
+            self._slide += ds * (follow if ds > 0 else leave)
+            self._apply_pos()
+            moving = True
+
+        if not moving:
+            if self._gain_target == 0.0:
+                self._cursor_x = None
+                self._anim_x = None
+            self._anim_id = None
+            self.area.queue_draw()
+            return False
+        self.area.queue_draw()
+        return True
+
+    def _error(self, message):
+        print(message, file=sys.stderr, flush=True)
+        dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR,
+                                   buttons=Gtk.ButtonsType.CLOSE, text=message)
+        dialog.set_title("Dock")
+        dialog.connect("response", lambda *_: dialog.destroy())
+        dialog.show()
+
+    def _launch(self, item, force=False):
+        key = item_key(item)
+        if not force and time.monotonic() < self._pending_launch.get(key, 0):
+            return
+        try:
+            app = GioUnix.DesktopAppInfo.new(item["desktop_id"]) if item.get("desktop_id") else None
+            if app is not None:
+                context = self.win.get_display().get_app_launch_context()
+                context.set_timestamp(Gtk.get_current_event_time())
+                if not app.launch([], context):
+                    raise RuntimeError("应用没有接受启动请求")
+            else:
+                args = command_words(item)
+                if not args:
+                    return
+                subprocess.Popen(args, start_new_session=True)
+        except (OSError, GLib.Error, RuntimeError) as exc:
+            self._error(f"无法打开 {item.get('name', '应用')}：{exc}")
+            return
+        self._pending_launch[key] = time.monotonic() + 2.5
+
+    def _open_settings(self):
+        log = os.path.join(HOME, '.cache', 'classic-layout/gui.log')
+        try:
+            os.makedirs(os.path.dirname(log), exist_ok=True)
+            with open(log, 'a') as f:
+                subprocess.Popen([os.path.join(HERE, "macdock-gui")],
+                                 start_new_session=True, stdout=f, stderr=f)
+        except OSError as exc:
+            self._error(f"无法打开 Dock 设置：{exc}")
+
+    def _edit_items(self, change):
+        try:
+            with config_edit() as cfg:
+                change(cfg["items"])
+        except (OSError, ValueError) as exc:
+            self._error(f"无法保存 Dock 图标：{exc}")
+            return
+        self.reload()
+
+    def _remove_item(self, item):
+        def remove(items):
+            if item in items:
+                items.remove(item)
+        self._edit_items(remove)
+
+    def _pin_item(self, item):
+        def append(items):
+            if not any(item_key(i) == item_key(item) for i in items):
+                items.append(item)
+        self._edit_items(append)
+
+    def _reorder(self, item, target, after):
+        def move(items):
+            if item in items and target in items and item != target:
+                items.remove(item)
+                items.insert(items.index(target) + int(after), item)
+        self._edit_items(move)
+
+    def _on_press(self, widget, event):
+        idx = self._icon_at(event.x, event.y)
+        if event.type != Gdk.EventType.BUTTON_PRESS:
+            return True
+        if event.button == 3:
+            self._popup_menu(event, idx)
+            return True
+        if event.button == 1 and idx >= 0:
+            self._press = (idx, self.icons[idx]["key"], event.x_root, event.y_root)
+            self._dragging = False
+            self._drop = None
+            self.area.queue_draw()
+            return True
+        return False
+
+    def _on_release(self, widget, event):
+        if event.button != 1 or self._press is None:
+            return False
+        origin, key, _, _ = self._press
+        drop, dragging = self._drop, self._dragging
+        self._press = self._drop = None
+        self._dragging = False
+        idx = self._icon_at(event.x, event.y)
+        self._on_motion(widget, event)
+        if origin >= len(self.icons) or self.icons[origin]["key"] != key:
+            return True
+        icon = self.icons[origin]
+        if dragging:
+            # 离开 Dock 松手只取消拖动，避免意外移除。
+            within = self._contains(self._bar, event.x, event.y) or idx >= 0
+            if within and drop is not None and drop != origin:
+                self._reorder(icon["item"], self.icons[drop]["item"], drop > origin)
+        elif idx == origin:
+            self._activate(icon)
+        return True
+
+    def _window_action(self, operation, wid):
+        try:
+            subprocess.Popen(["xdotool", operation, wid], start_new_session=True)
+        except OSError as exc:
+            self._error(f"无法操作窗口：{exc}")
+
+    def _app_window_list(self, icon):
+        return sorted(self._app_windows.get(icon["key"], []),
+                      key=lambda w: (not w["iconic"], w["id"] == self._active, w["desk"] == self._desk,
+                                     self._recent.get(w["id"], 0)), reverse=True)
+
+    def _activate(self, icon):
+        windows = self._app_window_list(icon)
+        if not windows:
+            self._launch(icon["item"])
+            return
+        wid = windows[0]["id"]
+        if wid == self._active and len(windows) > 1:
+            self._popup_menu(Gtk.get_current_event(), self.icons.index(icon), windows_only=True)
+        elif wid != self._active:
+            self._window_action("windowactivate", wid)
+
+    def _popup_menu(self, event, idx=-1, windows_only=False):
+        if event is None:
+            return
+        menu = Gtk.Menu()
+
+        def add(label, cb, parent=menu):
+            mi = Gtk.MenuItem(label=label)
+            mi.connect("activate", cb)
+            parent.append(mi)
+            return mi
+
+        if 0 <= idx < len(self.icons):
+            ic = self.icons[idx]
+            item = ic["item"]
+            windows = self._app_window_list(ic)
+            for window in windows:
+                prefix = "✓ " if window["id"] == self._active else ""
+                suffix = " · 已收起" if window["iconic"] else ""
+                if window["desk"].isdigit() and window["desk"] not in (self._desk, "4294967295"):
+                    suffix += f" · 工作区 {int(window['desk']) + 1}"
+                add(prefix + window["title"] + suffix,
+                    lambda _, wid=window["id"]: self._window_action("windowactivate", wid))
+            if not windows_only:
+                if item.get("command") or item.get("desktop_id"):
+                    add("再次打开" if windows else f"打开 {ic['name']}",
+                        lambda *_: self._launch(item, force=True))
+                if len(windows) == 1:
+                    add("关闭窗口", lambda *_: self._window_action("windowquit", windows[0]["id"]))
+                elif windows:
+                    close_menu = Gtk.Menu()
+                    close_entry = Gtk.MenuItem(label="关闭窗口")
+                    close_entry.set_submenu(close_menu)
+                    menu.append(close_entry)
+                    for window in windows:
+                        add(window["title"], lambda _, wid=window["id"]: self._window_action(
+                            "windowquit", wid), close_menu)
+                if ic["pinned"]:
+                    add("从 Dock 移除", lambda *_: self._remove_item(item))
+                elif item.get("desktop_id"):
+                    add("固定在 Dock", lambda *_: self._pin_item(item))
+
+        if not windows_only:
+            add("Dock 设置…", lambda *_: self._open_settings())
+            add("重载配置", lambda *_: self.reload())
+            add("退出 Dock", lambda *_: Gtk.main_quit())
+
+        def closed(*_):
+            self._menu_open = False
+            self._outside_since = None
+            self._gain_target = 0
+            self._hover = -1
+            self._start_anim()
+            GLib.idle_add(lambda: menu.destroy() or False)
+
+        menu.connect("deactivate", closed)
+        self._menu_open = True
+        self._slide_target = 1.0
+        self._start_anim()
+        menu.show_all()
+        menu.popup_at_pointer(event)
+
+    # ---- 窗口
+    def _on_realize(self, win):
+        gw = win.get_window()
+        if gw is not None:
+            gw.set_override_redirect(True)
+            self._cursor_name = None                      # 让光标在窗口就绪后真正生效
+            self._set_cursor(self.cfg.get("cursor", "default"))
+
+    def _apply_pos(self):
+        """把窗口放到(静止位置 + 自动隐藏的位移)。
+
+        注意:窗口比白条四周各大一圈 shadow_margin,所以**贴边那个方向的位置必须按
+        白条的边算,不能按窗口的边算** —— 否则白条会平白让出整个 shadow_margin。
+        底部按白条下边缘,左侧按白条左边缘,右侧按白条右边缘。
+        """
+        if self.win.get_window() is None:
+            return
+        geo = self._monitor().get_geometry()
+        w, h = self.win.get_size()
+        c = self.cfg
+        m = int(c["shadow_margin"]) if self.composited else 0
+
+        scale = c["mag_max_scale"] if c.get("magnify") else 1.0
+        # Tooltip space is invisible and should not lengthen the slide.
+        hide = math.ceil(self._cross_size() * scale + 2 * c["bar_padding"] + c["dot_area"]) + m + 2
+        if self.horiz:
+            x = geo.x + (geo.width - w) // 2
+            margin = int(c.get("margin_bottom", 0))
+            base = geo.y + geo.height - margin - (h - m)
+            y = base + round((1 - self._slide) * hide)
+        else:
+            y = geo.y + (geo.height - h) // 2
+            margin = int(c.get("margin_side", 14))
+            if self.side == "left":
+                base = geo.x + margin - m
+                x = base - round((1 - self._slide) * hide)
+            else:
+                base = geo.x + geo.width - margin - (w - m)
+                x = base + round((1 - self._slide) * hide)
+        if self._slide <= 0:
+            self._glass = None
+            self.win.hide()
+        else:
+            self.win.move(x, y)
+            if not self.win.get_visible():
+                self.win.show()
+                self.win.get_window().raise_()
+        self._win_pos = x, y
+
+    def _position(self):
+        self._apply_pos()
+        return False
+
+    def _on_configure(self, win, event):
+        size = event.width, event.height
+        if size != getattr(self, "_last_size", None):
+            self._last_size = size
+            GLib.idle_add(self._position)
+        return False
+
+    def _monitor_changed(self, *_):
+        self._resize()
+
+    # ---- 自动隐藏:轮询全局指针
+    def _pointer(self):
+        d = Gdk.Display.get_default()
+        dev = d.get_default_seat().get_pointer()
+        if dev is None:
+            return None
+        _, x, y = dev.get_position()
+        return int(x), int(y)
+
+    def _poll(self):
+        c = self.cfg
+        if not c.get("autohide"):
+            self._slide, self._slide_target = 1.0, 1.0
+            self._poll_id = None
+            return False
+        p = self._pointer()
+        if self._menu_open or self._press is not None:
+            self._outside_since = None
+            target = 1.0
+        elif p is None:
+            target = self._slide_target
+        else:
+            px, py = p
+            geo = self._monitor().get_geometry()
+            on_monitor = self._contains((geo.x, geo.y, geo.width, geo.height), px, py)
+            x, y = self._win_pos
+            rx, ry, rw, rh = self._bar
+            trigger = max(1, int(c.get("autohide_trigger", 4)))
+            if self.horiz:
+                along = x + rx - 12 <= px < x + rx + rw + 12
+                near_edge = py >= geo.y + geo.height - trigger
+                bridge = along and py >= y + ry + rh
+            elif self.side == "left":
+                along = y + ry - 12 <= py < y + ry + rh + 12
+                near_edge = px < geo.x + trigger
+                bridge = along and px < x + rx
+            else:
+                along = y + ry - 12 <= py < y + ry + rh + 12
+                near_edge = px >= geo.x + geo.width - trigger
+                bridge = along and px >= x + rx + rw
+            local = px - x, py - y
+            over = self._contains(self._bar, *local) or self._icon_at(*local) >= 0
+            keep = self._slide_target == 1 and (over or bridge)
+            if on_monitor and ((along and near_edge) or keep):
+                self._outside_since = None
+                target = 1.0
+            else:
+                now = time.monotonic()
+                if self._outside_since is None:
+                    self._outside_since = now
+                delay = int(c.get("autohide_delay", 600)) / 1000
+                target = 0.0 if now - self._outside_since >= delay else self._slide_target
+        if target and not self._slide_target and not self.win.get_visible():
+            self._sample_glass(*self.win.get_size())
+        if target != self._slide_target:
+            self._slide_target = target
+            self._start_anim()
+        return True
+
+    def _tick(self):
+        now = time.monotonic()
+        gw = self.win.get_window()
+        interval = self.cfg.get("raise_interval_ms", 0) / 1000
+        if gw and self.win.get_visible() and not self._menu_open and interval > 0:
+            if now - self._last_raise >= interval:
+                gw.raise_()
+                self._last_raise = now
+        if self._scan is not None and self._scan.done():
+            try:
+                previous_desk = self._desk
+                self._windows, active, self._desk = self._scan.result()
+                if previous_desk != self._desk or (self._active and active and self._active != active):
+                    self._glass = None
+                    self.area.queue_draw()
+                if active != self._active and active:
+                    self._recent[active] = now
+                self._active = active
+                self._recent = {w: t for w, t in self._recent.items() if w in self._windows}
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            self._scan = None
+        if self._scan is None and now >= getattr(self, "_next_scan", 0):
+            known = None
+            if self.cfg.get("show_running", True):
+                known = set(self._app_index)
+                for item in self.cfg["items"]:
+                    known.update(item_aliases(item))
+            self._scan = self._executor.submit(window_snapshot, self._windows, known)
+            self._next_scan = now + 0.65
+        self._pending_launch = {k: t for k, t in self._pending_launch.items() if now < t}
+        if self._press is None and not self._menu_open:
+            before = self._temp
+            old_groups = set(self._app_windows)
+            self._group_windows()
+            if before != self._temp:
+                self._load_icons()
+                self._hover = -1
+                self._resize()
+            elif old_groups != set(self._app_windows):
+                self.area.queue_draw()
+        return True
+
+    def _resize(self):
+        w, h = self._window_size()
+        self.area.set_size_request(w, h)
+        self.win.resize(w, h)
+        GLib.idle_add(self._position)
+        self.area.queue_draw()
+
+    def reload(self):
+        try:
+            cfg = load_config()
+        except (ValueError, OSError) as exc:
+            self._error(f"Dock 配置读取失败：{exc}")
+            return
+        rebuild = any(cfg[k] != self.cfg[k] for k in ("use_compositor", "auto_start_compositor"))
+        self.cfg = cfg
+        self._glass = None
+        self._hover = -1
+        self._press = self._drop = None
+        self._gain_target = 0.0
+        self._shadow = None
+        self._icon_cache.clear()
+        self._outside_since = None
+        if self._poll_id:
+            GLib.source_remove(self._poll_id)
+            self._poll_id = None
+        if not cfg.get("autohide"):
+            self._slide = self._slide_target = 1.0
+        if rebuild:
+            for owner, handler in self._monitor_signals:
+                owner.disconnect(handler)
+            for name in ("timer", "_anim_id"):
+                source = getattr(self, name)
+                if source:
+                    GLib.source_remove(source)
+                    setattr(self, name, None)
+            self.win.destroy()
+            self.build()
+            return
+        self._app_index = build_app_index()
+        self._group_windows()
+        self._load_icons()
+        Gtk.Settings.get_default().set_property("gtk-cursor-theme-name", cfg["cursor_theme"])
+        self._cursor_name = None
+        self._set_cursor(cfg["cursor"])
+        self._resize()
+        self._start_anim()
+        if cfg.get("autohide"):
+            self._poll_id = GLib.timeout_add(max(30, int(cfg["autohide_poll_ms"])), self._poll)
+
+
+# ---------------------------------------------------------------- 单实例
+
+def running_pid():
+    try:
+        with open(PIDFILE) as f:
+            pid = int(f.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            args = f.read().split(b"\0")
+        if len(args) >= 2 and os.path.realpath(os.fsdecode(args[1])) == os.path.join(HERE, "macdock"):
+            return pid
+    except Exception:
+        return None
+
+def write_pid():
+    os.makedirs(os.path.dirname(PIDFILE), exist_ok=True)
+    with open(PIDFILE, 'w') as f:
+        f.write(str(os.getpid()))
+
+def main():
+    args = set(sys.argv[1:])
+    if "--dump" in args:
+        print(json.dumps(DEFAULT_CONFIG, ensure_ascii=False, indent=2)); return
+    if "--kill" in args:
+        pid = running_pid()
+        if pid:
+            os.kill(pid, signal.SIGTERM); print("已退出 Dock")
+        else:
+            print("Dock 未在运行")
+        return
+    pid = running_pid()
+    if pid and "--restart" not in args:
+        print(f"Dock 已在运行 (pid {pid});用 --restart 重启", file=sys.stderr); return
+    if pid:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(30):
+            if not running_pid(): break
+            GLib.usleep(100000)
+
+    with open(PIDFILE + ".lock", "a") as instance:
+        try:
+            fcntl.flock(instance, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        write_pid()
+        try:
+            cfg = load_config()
+        except (ValueError, OSError) as exc:
+            print(f"Dock 配置无效，暂用默认值：{exc}", file=sys.stderr)
+            cfg = DEFAULT_CONFIG.copy()
+        dock = Dock(cfg)
+        try:
+            dock.build()
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda *_: Gtk.main_quit() or False)
+            GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, lambda *_: dock.reload() or True)
+            Gtk.main()
+        finally:
+            dock._executor.shutdown(wait=False, cancel_futures=True)
+            if running_pid() == os.getpid():
+                os.unlink(PIDFILE)
+
+
+if __name__ == "__main__":
+    main()

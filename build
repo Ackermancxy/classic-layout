@@ -1,0 +1,27 @@
+#!/bin/bash
+# Build outside the checkout. No downloads or system installation.
+set -euo pipefail
+export LC_ALL=C
+out=$1
+shift
+for part in "$@"; do
+  case $part in
+    wm)
+      source_tar=${MLVWM_TAR:?Set MLVWM_TAR to the upstream release tarball}
+      digest=0938425a18c1c02a5e99e3b45c5d03574d5e888e27a2e6b27eceeeefb1e1f1b2
+      tmp=$(mktemp -d)
+      trap 'rm -r -- "$tmp"' EXIT
+      cp -- "$source_tar" "$tmp/input"
+      echo "$digest  $tmp/input" | sha256sum -c -
+      tar -xzf "$tmp/input" -C "$tmp"
+      tree="$tmp/mlvwm-0.9.4"
+      patch -s -d "$tree" --fuzz=0 --batch -p1 < src/layout.patch
+      (cd "$tree"; xmkmf -a; make -C mlvwm -j4 CC='gcc -std=gnu17')
+      install -m755 "$tree/mlvwm/mlvwm" "$out/mlvwm"
+      ;;
+    clock|battery) gcc -std=gnu11 -O2 -Wall "src/mlvwm-$part.c" -lX11 -o "$out/mlvwm-$part";;
+    spaces) gcc -std=gnu11 -O2 -Wall src/mlvwm-spaces.c $(pkg-config --cflags --libs gtk+-3.0 x11) -o "$out/mlvwm-spaces";;
+    tray) gcc -std=c17 -O2 -Wall src/mlvwm-tray-pixels.c $(pkg-config --cflags --libs x11 xcomposite xext) -o "$out/mlvwm-tray-pixels";;
+    *) exit 2;;
+  esac
+done

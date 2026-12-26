@@ -1,0 +1,2 @@
+#!/bin/sh
+exec stalonetray -c "$(dirname "$0")/../config/tray"

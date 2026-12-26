@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Show the XDG application catalog below mlvwm's menu bar."""
+import locale, shutil
+import sys
+from collections import defaultdict
+
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GioUnix", "2.0")
+from gi.repository import Gdk, Gio, GioUnix, GLib, Gtk, Pango
+
+CATEGORIES = (
+    ("Development", "开发", "applications-development"),
+    ("Education", "教育", "applications-science"),
+    ("Game", "游戏", "applications-games"),
+    ("Graphics", "图形与摄影", "applications-graphics"),
+    ("Network", "网络", "applications-internet"),
+    ("Office", "办公", "applications-office"),
+    ("Science", "科学", "applications-science"),
+    ("Settings", "设置", "preferences-system"),
+    ("System", "系统", "applications-system"),
+    ("Utility", "工具", "applications-utilities"),
+    ("Other", "其他", "application-x-executable"),
+)
+
+
+def installed_apps():
+    apps = {}
+    for app in Gio.AppInfo.get_all():
+        if isinstance(app, GioUnix.DesktopAppInfo) and app.should_show() and shutil.which(app.get_executable() or ""):
+            apps.setdefault(app.get_id(), app)
+    return sorted(apps.values(), key=lambda app: (
+        locale.strxfrm(app.get_display_name().casefold()), app.get_id()))
+
+
+def category_of(app):
+    tags = set((app.get_categories() or "").split(";"))
+    return next((key for key, _, _ in CATEGORIES if key in tags), "Other")
+
+
+def menu_item(label, icon=None):
+    item = Gtk.MenuItem()
+    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+    image = Gtk.Image.new_from_gicon(icon or Gio.ThemedIcon.new("application-x-executable"),
+                                   Gtk.IconSize.MENU)
+    image.set_pixel_size(16)
+    row.pack_start(image, False, False, 0)
+    text = Gtk.Label(label=label, xalign=0)
+    text.set_max_width_chars(40)
+    text.set_ellipsize(Pango.EllipsizeMode.END)
+    row.pack_start(text, True, True, 0)
+    item.add(row)
+    return item
+
+
+def make_menu():
+    menu = Gtk.Menu()
+    menu.get_style_context().add_class("mlvwm-app-catalog")
+    return menu
+
+
+def launch_app(_, app_id):
+    try:
+        app = GioUnix.DesktopAppInfo.new(app_id)
+        if app is None:
+            raise RuntimeError("应用已移除或启动文件已失效")
+        context = Gdk.Display.get_default().get_app_launch_context()
+        context.set_timestamp(Gtk.get_current_event_time())
+        if not app.launch([], context):
+            raise RuntimeError("启动请求未成功")
+    except (GLib.Error, RuntimeError) as exc:
+        dialog = Gtk.MessageDialog(message_type=Gtk.MessageType.ERROR,
+                                   buttons=Gtk.ButtonsType.CLOSE,
+                                   text=f"无法打开 {app_id}")
+        dialog.format_secondary_text(str(exc))
+        dialog.run()
+        dialog.destroy()
+
+
+def append_group(parent, label, icon_name, apps):
+    child = make_menu()
+    for app in apps:
+        row = menu_item(app.get_display_name(), app.get_icon())
+        row.set_tooltip_text(app.get_description() or app.get_id())
+        row.connect("activate", launch_app, app.get_id())
+        child.append(row)
+    item = menu_item(label, Gio.ThemedIcon.new(icon_name))
+    item.set_submenu(child)
+    parent.append(item)
+
+
+def show_menu(apps):
+    display = Gdk.Display.get_default()
+    pointer = display.get_default_seat().get_pointer()
+    screen, x, y = pointer.get_position()
+    root = screen.get_root_window()
+    monitor = display.get_monitor_at_point(x, y)
+    geo = monitor.get_geometry()
+
+    css = Gtk.CssProvider()
+    css.load_from_data(b"""
+        menu.mlvwm-app-catalog {
+            background-color: #eee;
+            border: 1px solid #303030;
+            border-radius: 0;
+            padding: 2px 0;
+        }
+        menu.mlvwm-app-catalog menuitem { padding: 2px 7px; min-height: 18px; }
+        menu.mlvwm-app-catalog menuitem:hover { background-color: #252525; color: #fff; }
+    """)
+    Gtk.StyleContext.add_provider_for_screen(screen, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    menu = make_menu()
+    if apps:
+        groups = defaultdict(list)
+        for app in apps:
+            groups[category_of(app)].append(app)
+        append_group(menu, "所有应用", "view-list-symbolic", apps)
+        for key, label, icon in CATEGORIES:
+            if groups[key]:
+                append_group(menu, label, icon, groups[key])
+    else:
+        row = Gtk.MenuItem(label="没有可启动的应用")
+        row.set_sensitive(False)
+        menu.append(row)
+
+    menu.show_all()
+    rect = Gdk.Rectangle()
+    rect.x, rect.y = geo.x + geo.width - 8, geo.y + 26
+    rect.width = rect.height = 1
+    event = Gdk.Event.new(Gdk.EventType.BUTTON_RELEASE)
+    event.button.window = root
+    event.button.button = 1
+    event.button.x_root, event.button.y_root = x, y
+    event.set_device(pointer)
+    # The native menu briefly regrabs the pointer while it closes.
+    attempts = 0
+
+    def popup():
+        nonlocal attempts
+        attempts += 1
+        menu.popup_at_rect(root, rect, Gdk.Gravity.NORTH_EAST, Gdk.Gravity.NORTH_EAST, event)
+        if menu.get_mapped():
+            menu.connect("deactivate", lambda *_: GLib.idle_add(Gtk.main_quit))
+            return False
+        if attempts >= 5:
+            Gtk.main_quit()
+            return False
+        return True
+
+    GLib.timeout_add(70, popup)
+    Gtk.main()
+
+
+def main():
+    locale.setlocale(locale.LC_COLLATE, "")
+    apps = installed_apps()
+    if sys.argv[1:] == ["--list"]:
+        for app in apps:
+            print(f"{app.get_id()}\t{category_of(app)}\t{app.get_display_name()}")
+        return
+    show_menu(apps)
+
+
+if __name__ == "__main__":
+    main()

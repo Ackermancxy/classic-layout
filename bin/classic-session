@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Build a private per-session menu, then supervise only our own processes."""
+import argparse
+import ctypes as c
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess as sp
+import tempfile
+import time
+
+BIN = Path(__file__).resolve().parent
+CONFIG = BIN.parent / "config"
+os.environ["PATH"] = str(BIN) + os.pathsep + os.environ.get("PATH", os.defpath)
+os.environ["GDK_BACKEND"] = "x11"
+
+
+def selections():
+    x = c.CDLL("libX11.so.6")
+    x.XOpenDisplay.restype = c.c_void_p
+    d = c.c_void_p(x.XOpenDisplay(None))
+    if not d:
+        raise SystemExit("No X display. Start from xinit or a separate X11 session.")
+    screen = str(x.XDefaultScreen(d))
+    result = {}
+    for key in ("_NET_SYSTEM_TRAY_S", "_NET_WM_CM_S", "WM_S"):
+        atom = x.XInternAtom(d, (key + screen).encode(), 0)
+        result[key] = bool(x.XGetSelectionOwner(d, atom))
+    x.XCloseDisplay(d)
+    return result
+
+
+def menu(args, tray):
+    entries = []
+    def add(name, command):
+        entries.append(f'Swallow "{name}" Action Exec "{name}" exec {command}')
+    if (BIN / 'mlvwm-clock').exists():
+        add("mlvwm-clock", "mlvwm-clock -strftime '%m/%d %H:%M" + (":%S" if args.seconds else "") + "'")
+    battery = BIN / "mlvwm-battery"
+    if battery.exists() and not args.no_battery and sp.call([battery, "--probe"]) == 0:
+        add("mlvwm-battery", "mlvwm-battery")
+    if tray:
+        add("stalonetray", "classic-tray")
+    spaces = (BIN / "mlvwm-spaces").exists()
+    if spaces:
+        add("mlvwm-spaces", "mlvwm-spaces panel")
+    text = (CONFIG / "menu").read_text()
+    text = text.replace("@DOCK@", '"Dock Settings..." Action Exec "Settings" exec macdock-gui' if (BIN / 'macdock').exists() else '')
+    text = text.replace("@SPACES@", '"Overview..." Action Exec "Overview" exec mlvwm-spaces overview' if spaces else '')
+    return text.replace("@WIDGETS@", "\n".join(entries)).replace("@ICONS@", str(CONFIG))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for flag in ("no-tray", "no-battery", "no-dock", "no-compositor", "seconds", "hot-corner", "print-menu"):
+        p.add_argument("--" + flag, action="store_true")
+    args = p.parse_args()
+    owners = selections()
+    tray = (BIN / "mlvwm-tray-pixels").exists() and not args.no_tray and bool(shutil.which("stalonetray"))
+    if tray and owners["_NET_SYSTEM_TRAY_S"]:
+        print("Tray already active. Skipping embedded tray.")
+        tray = False
+    text = menu(args, tray)
+    if args.print_menu:
+        print(text)
+        return
+    if not os.environ.get("DISPLAY"):
+        raise SystemExit("Set DISPLAY before starting an X11 session.")
+    if owners["WM_S"] or b"window id #" in sp.check_output(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"]):
+        raise SystemExit("Window manager already active. Please use a separate X display.")
+    children = []
+    def start(*cmd):
+        children.append(sp.Popen(cmd, start_new_session=True))
+        return children[-1]
+    def stop(*_):
+        raise SystemExit(0)
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, stop)
+    with tempfile.TemporaryDirectory(prefix="classic-") as tmp:
+        rc = Path(tmp) / "menu"
+        rc.write_text(text)
+        try:
+            if not args.no_compositor and not owners["_NET_WM_CM_S"] and shutil.which("picom"):
+                start("picom", "--config", "/dev/null", "--backend", "xrender")
+                for _ in range(30):
+                    if selections()["_NET_WM_CM_S"]:
+                        break
+                    time.sleep(.05)
+            sp.run(["xsetroot", "-cursor_name", "left_ptr"], check=False)
+            if shutil.which("hsetroot"):
+                sp.run(["hsetroot", "-solid", "#476e77"], check=False)
+            else:
+                sp.run(["xsetroot", "-solid", "#476e77"], check=False)
+            wm = start(BIN / "mlvwm", "-f", rc)
+            for _ in range(240):
+                if wm.poll() is not None:
+                    raise SystemExit("MLVWM failed to start")
+                if b"window id #" in sp.check_output(["xprop", "-root", "_NET_SUPPORTING_WM_CHECK"]):
+                    break
+                time.sleep(.05)
+            else:
+                raise SystemExit("Window manager startup timed out. Try --no-tray --no-battery.")
+            if args.hot_corner and (BIN / "mlvwm-spaces").exists():
+                start(BIN / "classic-corner")
+            if tray:
+                start(BIN / "mlvwm-tray-pixels")
+                if shutil.which("snixembed") and os.getenv("DBUS_SESSION_BUS_ADDRESS"):
+                    start("snixembed")
+            if not args.no_dock and (BIN / "macdock").exists():
+                start(BIN / "macdock")
+            raise SystemExit(wm.wait())
+        finally:
+            for child in reversed(children):
+                if child.poll() is None:
+                    child.terminate()
+            for child in children:
+                try:
+                    child.wait(timeout=2)
+                except sp.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+
+if __name__ == "__main__":
+    main()
