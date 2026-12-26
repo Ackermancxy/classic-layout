@@ -17,7 +17,7 @@ CURRENT = BASE / "current"
 STATE = BASE / "versions.json"
 FILES = {
     "wm": ["bin/classic-session", "bin/classic-corner", "bin/mlvwm-send-workspace", "config/menu", "config/windows.xpm"],
-    "dock": ["bin/macdock", "bin/macdock-gui"],
+    "dock": ["bin/macdock", "bin/macdock-gui", "presets/left-glass.json"],
     "apps": ["bin/mlvwm-app-menu"],
     "tray": ["bin/classic-tray", "config/tray"],
     "spaces": [], "clock": [], "battery": [],
@@ -156,12 +156,13 @@ def main():
         if not args.source or not args.source.is_file():
             sys.exit("Provide --source /path/to/mlvwm-0.9.4.tar.gz")
         env["MLVWM_TAR"] = str(args.source.resolve())
-    stage = Path(tempfile.mkdtemp(prefix="v0.1.0-", dir=BASE))
+    stage = Path(tempfile.mkdtemp(prefix="v0.1.1-", dir=BASE))
     try:
         (stage / "bin").mkdir()
         (stage / "config").mkdir()
         for part in parts:
             for file in FILES[part]:
+                (stage / file).parent.mkdir(exist_ok=True)
                 shutil.copy2(SOURCE / file, stage / file)
         native = [part for part in parts if part not in ("dock", "apps")]
         if native:

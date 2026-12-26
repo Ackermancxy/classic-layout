@@ -1,14 +1,14 @@
-# Classic Layout 0.1.0
+# Classic Layout 0.1.1
 
 [中文安装指南](README.zh-CN.md) · [English installation guide](README.en.md) · [展示图 / Gallery](../README.md)
 
-面向 Arch Linux 和 X11 的经典桌面布局。可以安装完整 MLVWM 会话，也可以只选 Dock、应用菜单或顶栏组件。
+本次发行包新增左侧玻璃 Dock 预设、完整中英文安装指南和四张展示图。安装或更新 Dock 时会同时安装预设文件，保留当前布局和固定应用。
 
-A classic desktop for Arch Linux on X11. Install a complete MLVWM session or pick the Dock, app catalog and panel components you need.
+This Arch Linux X11 release includes the Left Glass Dock preset, full Chinese and English guides, and four screenshots. Installing or updating the Dock now installs the preset alongside it, leaving your active layout and pinned apps intact.
 
 ![默认底部 Dock 和窗口菜单 / Default bottom Dock and Window menu](desktop.png)
 
-## 首版功能 · First release
+## 桌面功能 · Desktop features
 
 | 中文 | English |
 | --- | --- |
@@ -25,9 +25,9 @@ A classic desktop for Arch Linux on X11. Install a complete MLVWM session or pic
 
 [左侧玻璃预设 / Left Glass JSON](../presets/left-glass.json) · [设置面板 / Settings screenshot](dock-settings.png)
 
-该预设与 0.1.0 兼容，单独提供，未改动原始发行包。截图使用演示数据，背景取样默认关闭。
+按照安装指南可切换为左侧布局。截图使用演示数据，背景取样默认关闭。
 
-This preset works with 0.1.0 and is available separately. The original release archive is unchanged. Screenshots use sample data. Background sampling is off by default.
+Follow the installation guide to switch to the left layout. Screenshots use sample data. Background sampling is off by default.
 
 ## 安装与验证 · Installation and testing
 

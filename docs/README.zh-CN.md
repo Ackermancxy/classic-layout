@@ -116,11 +116,11 @@ Swallow "mlvwm-spaces" Action Exec "mlvwm-spaces" exec mlvwm-spaces panel
 
 默认 Dock 位于底部。[左侧玻璃预设](../presets/left-glass.json)采用 44 像素图标、浅色半透明底和高光边缘。透明效果需要合成器，背景取样保持关闭。
 
-先退出项目会话或停止独立 Dock。首次配置时，在最新仓库根目录运行下列命令。若使用原始 0.1.0 压缩包，请先[单独下载预设](https://raw.githubusercontent.com/Ackermancxy/classic-layout/main/presets/left-glass.json)，将它放在项目的 `presets/left-glass.json`。
+从 0.1.1 起，预设会随 Dock 安装。先退出项目会话或停止独立 Dock，首次配置可运行以下命令。
 
 ```sh
 mkdir -p "$HOME/.config/classic-layout"
-cp -i presets/left-glass.json "$HOME/.config/classic-layout/dock.json"
+cp -i "$HOME/.local/share/classic-layout/current/presets/left-glass.json" "$HOME/.config/classic-layout/dock.json"
 ```
 
 若提示文件已存在，请选择不覆盖，手动把所需外观字段合并到原有 JSON，保留 `items` 中的固定应用。重新启动会话或 Dock 后生效。

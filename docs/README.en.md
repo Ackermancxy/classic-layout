@@ -121,14 +121,11 @@ The default Dock sits at the bottom. The [Left Glass preset](../presets/left-gla
 moves it to the left, sets the icons to 44 px and uses a translucent rim. Start
 a compositor for transparency. Background sampling stays off.
 
-Exit the session or stop the Dock. For a fresh setup, run the following from
-the current checkout. If you downloaded the original 0.1.0 archive, get the
-[separate preset](https://raw.githubusercontent.com/Ackermancxy/classic-layout/main/presets/left-glass.json)
-and save it under `presets/left-glass.json` first.
+Version 0.1.1 installs the preset with the Dock. Exit the session or stop the Dock before applying it to a fresh setup.
 
 ```sh
 mkdir -p "$HOME/.config/classic-layout"
-cp -i presets/left-glass.json "$HOME/.config/classic-layout/dock.json"
+cp -i "$HOME/.local/share/classic-layout/current/presets/left-glass.json" "$HOME/.config/classic-layout/dock.json"
 ```
 
 If the file already exists, decline replacement to keep your pins. Merge only

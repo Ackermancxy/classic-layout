@@ -9,7 +9,11 @@ base="$HOME/.local/share/classic-layout"
 echo untouched > "$HOME/.xinitrc"
 ./layout plan
 test ! -e "$base"
+mkdir -p "$HOME/.config/classic-layout"
+echo '{"items":[],"position":"right"}' > "$HOME/.config/classic-layout/dock.json"
 ./layout install --profile dock
+cmp presets/left-glass.json "$base/current/presets/left-glass.json"
+grep -q '"position":"right"' "$HOME/.config/classic-layout/dock.json"
 ./layout verify
 test ! -e "$base/current/bin/mlvwm"
 ./layout install --profile dock | grep 'Already current'
